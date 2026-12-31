@@ -9,8 +9,8 @@ One static program. No database, no web page, no port open for git.
 ## Rules
 
 1. **Git is the wanted state.** The server pulls it. Nothing else changes a config.
-2. **An agent that is away is normal.** Its state is `waiting`, not an error. When it comes back it gets the newest
-   config only, not the ones in between.
+2. **An agent that is away is normal,** not an error. It keeps its last state, and a new config for it is `waiting`.
+   When it comes back it gets the newest config only, not the ones in between.
 3. **A commit is used as a whole or not at all.** All agents are rendered and checked first. After a bad commit the last
    good one stays in use, also after a restart, and also when git cannot be reached.
 4. **The login says who an agent is.** Never what the agent says about itself (instance UID, attributes).
@@ -78,8 +78,7 @@ configs/
 
 Only files that the profile names, groups that an agent is in, and agents that the server config has may be there. All
 else is an error, so a typing mistake is found and not ignored. `README.md` is allowed in each folder. Symlinks,
-submodules, a file over 256 KiB (for a
-merged file: all its layers together) and more than 4 MiB in all are errors.
+submodules, a file over 256 KiB (for a merged file: all its layers together) and more than 4 MiB in all are errors.
 
 A file that no layer has is not sent. An agent without any file gets no offer: it keeps what it has. (An empty config map
 would stop an OpenTelemetry Collector.) To take all settings away, send an empty object: `{}`.
@@ -92,10 +91,15 @@ own files. `null` is a value: it does not delete.
 
 - JSON is written again with sorted keys. Numbers stay as they are written.
 - YAML with one layer is sent byte for byte. With more layers it is merged as nodes, so a value keeps its style and tag;
-  comments may get lost. Anchors, aliases and `<<` are errors when more than one layer has the file.
+  comments may get lost.
 - The same key twice in one object is an error in both; for YAML also two spellings of one key (`1` and `0x1`). So are
   more than one YAML document, lines that start with `%`, and a nesting over 64.
 - Any other type cannot be merged (`merge: true` is an error).
+
+A YAML file that the server merges, or checks against a list in `allow`, has strict rules, so that every YAML reader sees
+the same: no anchor, alias or `<<`, and each key is a text. A key that some YAML versions read as something else (`on`,
+`yes`, `~`, `1_000`) needs quotes. Such a file has 50,000 keys and values at most. The rules are the same for one layer
+and for more. A YAML file with `merge: false` and `allow: all` is sent as it is.
 
 ## Allow list
 
@@ -105,15 +109,8 @@ and all below it. A list is one value. An empty object is a value too. Letter ca
 
 `allow` has no default. For a type that the server cannot read it can only be `all`.
 
-So that an agent reads the same keys as the server, a file with a list in `allow` may not have:
-
-- a key with `::` or a value with `${`: an OpenTelemetry Collector splits the first, and puts a file or a variable of the
-  device in place of the second;
-- a YAML key without quotes that some YAML versions do not read as a text (`on`, `yes`, `~`, `1_000`), an alias, an
-  anchor or `<<`.
-
-An alias, a list or an object as a key is an error in every YAML file. A merged YAML file has 50,000 keys and values at
-most.
+A file with a list in `allow` may also not have a key with `::` or a value with `${`: an OpenTelemetry Collector splits
+the first, and puts a file or a variable of the device in place of the second.
 
 The check runs on the rendered file of each agent, and on each layer file alone, so a wrong key is found also when a
 later layer hides it.
@@ -188,7 +185,7 @@ health text, connected or not, last contact, version of the agent. In `state_dir
   The sink compares what is posted with what is true and posts the difference: nothing is lost when GitHub is down, and
   nothing is posted twice after a restart. After a write with no answer it reads what GitHub has. An agent that is taken out of
   the server config gets `inactive`. The texts are fixed ones: what an agent writes about an error can hold something
-  private, so it is only in `status` and in the log. One request at a time, a second between two writes, and it obeys the limits
+  private, so it is only in `/status`, never in the log, the metrics or on GitHub. One request at a time, a second between two writes, and it obeys the limits
   that GitHub answers. The followed repo must have no workflow that runs on deployments.
 
 ## Commands
