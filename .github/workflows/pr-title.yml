@@ -1,0 +1,37 @@
+name: PR title
+
+# The squash merge uses the pull request title as the commit message, and
+# release-please reads those messages. So the title must follow
+# Conventional Commits.
+#
+# This is a plain pull_request workflow with one shell step: no token, no
+# action from outside, no code from the pull request.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  title:
+    name: Conventional Commits title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the title
+        env:
+          # The title goes in through the environment, never into the
+          # script text, so a title cannot inject shell code.
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='security|feat|fix|perf|revert|docs|chore|ci|test|refactor|build|style'
+          re="^(${types})(\([^()]+\))?!?: [^[:space:]].*\$"
+          # One line only: a newline in the title fails the check.
+          if [[ $TITLE != *$'\n'* && $TITLE =~ $re ]]; then
+            echo "The title follows Conventional Commits."
+            exit 0
+          fi
+          echo "::error::The pull request title does not follow Conventional Commits."
+          echo "It must look like \"feat: add X\" or \"fix(scope): Y\"."
+          echo "Allowed types: ${types//|/, }."
+          exit 1
