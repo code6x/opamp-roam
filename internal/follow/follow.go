@@ -4,6 +4,7 @@ package follow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"sync"
@@ -18,6 +19,8 @@ import (
 
 const (
 	savedFile = "last-good.json"
+	triesFile = "tries.json"
+	maxTries  = 2
 	maxDelay  = 10 * time.Minute
 	// firstTry is how long agents wait after a start for the newest revision, before the saved one is used.
 	firstTry = 30 * time.Second
@@ -41,7 +44,7 @@ type Follower struct {
 	log *slog.Logger
 
 	render func(*config.Config, map[string][]byte) (map[string]*render.Config, error) // a test can change it
-	marks  marks
+	tries  tries
 
 	seen     string // the newest revision, good or bad
 	failures int    // of the source, one after the other
@@ -50,9 +53,23 @@ type Follower struct {
 	status Status
 }
 
-// New makes a follower. It calls use for each good revision.
-func New(cfg *config.Config, src source.Source, log *slog.Logger, use func(string, map[string]*render.Config)) *Follower {
-	return &Follower{cfg: cfg, src: src, log: log, use: use, render: render.Render, marks: marks{dir: cfg.StateDir}}
+// tries counts for each revision how often its render began and did not end. It is a file, so it knows
+// of a render that ended the program, for example because it needed too much memory.
+type tries struct {
+	Version string         `json:"version"` // of the program: another one may do better
+	Count   map[string]int `json:"count"`
+}
+
+// New makes a follower. It calls use for each good revision. version is the one of the program.
+func New(cfg *config.Config, src source.Source, version string, log *slog.Logger, use func(string, map[string]*render.Config)) *Follower {
+	f := &Follower{cfg: cfg, src: src, log: log, use: use, render: render.Render}
+	if _, err := statefile.Load(cfg.StateDir, triesFile, &f.tries); err != nil {
+		log.Error("it is not known if a revision ended the program", "error", err)
+	}
+	if f.tries.Version != version || f.tries.Count == nil {
+		f.tries = tries{version, map[string]int{}}
+	}
+	return f
 }
 
 // Status returns a copy.
@@ -72,13 +89,10 @@ func (f *Follower) set(change func(s *Status)) (before Status) {
 
 // Run works until the context ends.
 func (f *Follower) Run(ctx context.Context) {
-	if err := f.marks.load(); err != nil {
-		f.log.Error("it is not known if a revision ended the server", "error", err)
-	}
 	// The saved revision may be old: an agent must not get it when a newer one is some seconds away.
 	f.poll(ctx, firstTry)
 	if f.Status().Revision == "" && ctx.Err() == nil {
-		f.useSaved(ctx)
+		f.useSaved()
 	}
 	for {
 		select {
@@ -123,7 +137,7 @@ func (f *Follower) poll(ctx context.Context, limit time.Duration) {
 		f.sourceWorks()
 	default:
 		f.sourceWorks()
-		f.try(ctx, snap)
+		f.try(snap)
 	}
 }
 
@@ -153,20 +167,30 @@ func (f *Follower) refuse(revision string, err error) {
 	}
 }
 
-// try uses a revision when all of it is good.
-func (f *Follower) try(ctx context.Context, snap *source.Snapshot) {
-	if f.marks.ends(snap.Revision) {
-		f.refuse(snap.Revision, errEnded)
-		return
+// check renders a revision. The try is counted before, and taken back after it, good or bad. A program
+// that ends in the middle leaves the count: so a revision can end it maxTries times, and not for ever.
+func (f *Follower) check(snap *source.Snapshot) (map[string]*render.Config, error) {
+	if f.tries.Count[snap.Revision] >= maxTries {
+		return nil, fmt.Errorf("the program ended %d times while it checked this revision, so this version does not try it again. "+
+			"If the revision was not the reason, remove %s in state_dir and start the server again", maxTries, triesFile)
 	}
-	f.marks.forget()
-	end, err := f.marks.begin(ctx, snap.Revision)
-	if err != nil {
-		f.sourceFails(err)
-		return
-	}
+	f.tries.Count[snap.Revision]++
+	f.saveTries()
 	configs, err := f.render(f.cfg, snap.Files)
-	f.unmark(end)
+	delete(f.tries.Count, snap.Revision) // with a defer it would also go away in a panic
+	f.saveTries()
+	return configs, err
+}
+
+func (f *Follower) saveTries() {
+	if err := statefile.Save(f.cfg.StateDir, triesFile, f.tries); err != nil {
+		f.log.Error("the tries of a revision are not counted", "error", err)
+	}
+}
+
+// try uses a revision when all of it is good.
+func (f *Follower) try(snap *source.Snapshot) {
+	configs, err := f.check(snap)
 	if err != nil {
 		f.refuse(snap.Revision, err)
 		return
@@ -184,15 +208,6 @@ func (f *Follower) try(ctx context.Context, snap *source.Snapshot) {
 		f.log.Info("new revision in use", "revision", text.Short(snap.Revision), "before", text.Short(before.Revision))
 	}
 	f.use(snap.Revision, configs)
-}
-
-var errEnded = errors.New("the server ended while it checked this revision, so it is not tried again. " +
-	"Push a new one, or remove " + triedFile + " in state_dir and start the server again")
-
-func (f *Follower) unmark(end func() error) {
-	if err := end(); err != nil {
-		f.log.Error("the mark of the revision stays: it will be refused after a restart", "error", err)
-	}
 }
 
 // saved is the file with the last good revision.
@@ -222,7 +237,7 @@ func originOf(cfg config.Source) origin {
 }
 
 // useSaved checks the last good revision with the server config of now.
-func (f *Follower) useSaved(ctx context.Context) {
+func (f *Follower) useSaved() {
 	var last saved
 	found, err := statefile.Load(f.cfg.StateDir, savedFile, &last)
 	if err != nil {
@@ -237,16 +252,7 @@ func (f *Follower) useSaved(ctx context.Context) {
 		f.log.Warn("the last good revision is from another source: nothing is offered until a new one comes", "revision", revision)
 		return
 	}
-	if f.marks.ends(last.Revision) {
-		f.log.Error("the last good revision is not used", "revision", revision, "error", errEnded)
-		return
-	}
-	if end, err := f.marks.begin(ctx, last.Revision); err != nil {
-		f.log.Error("the last good revision is used without a mark", "error", err) // better than no config
-	} else {
-		defer f.unmark(end)
-	}
-	configs, err := f.render(f.cfg, last.Files)
+	configs, err := f.check(&last.Snapshot)
 	if err != nil {
 		f.log.Error("the last good revision does not pass the server config of now: nothing is offered until a good one comes",
 			"revision", revision, "error", text.Cut(err.Error(), maxError))

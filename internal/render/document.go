@@ -41,12 +41,13 @@ func (d *document) write() ([]byte, error) {
 	return writeYAML(d.yaml)
 }
 
-// merge lays another document over this one.
-func (d *document) merge(over *document) *document {
+// merge lays another document over this one. After it the other one may not be used.
+func (d *document) merge(over *document) {
 	if d.format == config.JSON {
-		return &document{format: d.format, json: mergeJSON(d.json, over.json)}
+		d.json = mergeJSON(d.json, over.json)
+	} else {
+		d.yaml = mergeYAML(d.yaml, over.yaml)
 	}
-	return &document{format: d.format, yaml: mergeYAML(d.yaml, over.yaml)}
 }
 
 // Value is one value of a file, and the keys that lead to it.

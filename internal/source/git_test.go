@@ -406,7 +406,7 @@ func TestEnvironment(t *testing.T) {
 	env := strings.Join(g.env(""), "\n")
 	for _, want := range []string{"-i /k", "UserKnownHostsFile=/h", "StrictHostKeyChecking=yes", "BatchMode=yes", "GIT_ALLOW_PROTOCOL=ssh",
 		"HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
-		"=fetch.unpackLimit\n", "=core.bigFileThreshold\n"} {
+		"=fetch.unpackLimit\n", "=core.bigFileThreshold\n", "=pack.threads\n"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("%q is missing in %s", want, env)
 		}

@@ -95,21 +95,20 @@ func readJSONObject(dec *json.Decoder, depth, path int) (any, error) {
 	return object, err
 }
 
-// mergeJSON lays over on base. It changes neither of them.
+// mergeJSON lays over on base, and changes base.
 func mergeJSON(base, over any) any {
 	old, ok := base.(map[string]any)
 	next, ok2 := over.(map[string]any)
 	if !ok || !ok2 {
 		return over
 	}
-	merged := maps.Clone(old)
 	for key, value := range next {
-		if before, ok := merged[key]; ok {
+		if before, ok := old[key]; ok {
 			value = mergeJSON(before, value)
 		}
-		merged[key] = value
+		old[key] = value
 	}
-	return merged
+	return old
 }
 
 // writeJSON writes sorted keys, no spaces, and < > & as they are.

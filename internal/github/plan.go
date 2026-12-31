@@ -67,9 +67,6 @@ func next(rec record, a *agents.Agent, now time.Time) (do step, state, about str
 	if state == rec.State {
 		return nothing, "", ""
 	}
-	if a.State == agents.Applied && a.Incomplete && rec.State == success {
-		return nothing, "", "" // it will be known soon
-	}
 	return post, state, about
 }
 
@@ -80,7 +77,7 @@ func truth(a *agents.Agent, now time.Time) (state, about string) {
 	case agents.Refused:
 		return failure, "the agent refused the config: the reason is in the status of the server"
 	case agents.Applied:
-		return inProgress, "applied, but the agent is not healthy"
+		return inProgress, "applied, but the agent is not healthy, or that is not known"
 	}
 	if a.Offered.Hash == a.Wanted.Hash && a.Connected(now) {
 		return inProgress, "sent to the agent"

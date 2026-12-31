@@ -10,7 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -43,9 +43,11 @@ var (
 // fixture is a server with the agents a and b, a clock that the test moves, and a first config.
 type fixture struct {
 	*Server
-	t   *testing.T
-	log *syncBuffer
+	t    *testing.T
+	log  *syncBuffer
+	link link // the connection of all requests that do not need a real one
 
+	start time.Time
 	clock sync.Mutex
 	time  time.Time
 }
@@ -69,7 +71,8 @@ func (b *syncBuffer) String() string {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	f := &fixture{t: t, log: &syncBuffer{}, time: time.Now()}
+	f := &fixture{t: t, log: &syncBuffer{}, start: time.Now()}
+	f.time = f.start
 	log := slog.New(slog.NewTextHandler(f.log, nil))
 	tokens, _, _ := testTokens(t)
 	server, err := New("/v1/opamp", agents.NewStore(t.TempDir(), []string{"a", "b"}, log), tokens, log)
@@ -77,7 +80,6 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	server.now = func() time.Time { f.clock.Lock(); defer f.clock.Unlock(); return f.time }
-	server.refuseAfter = 50 * time.Millisecond
 	f.Server = server
 	f.publish("01")
 	return f
@@ -143,9 +145,7 @@ func (f *fixture) wantOffer(name string, answer *protobufs.ServerToAgent, want i
 
 // poll does what serve and the library do for an HTTP request.
 func (f *fixture) poll(name string, m *protobufs.AgentToServer) *protobufs.ServerToAgent {
-	place := f.enter(name)
-	defer place.back()
-	return f.Server.poll(place, m)
+	return f.Server.poll(f.enter(name, &f.link), m)
 }
 
 func TestPollingAgent(t *testing.T) {
@@ -218,20 +218,6 @@ func TestAgentThatTakesNoConfig(t *testing.T) {
 	if a := f.agent(); a.State != agents.Waiting || a.Offered.Hash != "" {
 		t.Errorf("agent: %+v", a)
 	}
-}
-
-func TestFailedConfigIsNotOfferedAgain(t *testing.T) {
-	f := newFixture(t)
-	f.poll("a", message(1))
-	f.wantOffer("failed", f.poll("a", message(2, short, status(1, failed, "bad\nkey"))), -1)
-	f.wait(time.Hour)
-	f.wantOffer("later", f.poll("a", message(3, short)), -1)
-	f.wantOffer("after a restart", f.poll("a", message(0, status(1, failed, "bad key"), func(m *protobufs.AgentToServer) { m.InstanceUid = uid2 })), -1)
-	if a := f.agent(); a.State != agents.Refused || a.Reason != "bad key" {
-		t.Errorf("agent: %+v", a)
-	}
-	f.publish("02")
-	f.wantOffer("new config", f.poll("a", message(1, short, func(m *protobufs.AgentToServer) { m.InstanceUid = uid2 })), 2)
 }
 
 func TestOlderHashIsAnOffer(t *testing.T) {
@@ -380,9 +366,9 @@ func TestOfferWaitsShortlyForTheFullState(t *testing.T) {
 		if m := conn.next(); m != nil {
 			t.Errorf("before the full state: %v", m)
 		}
-		time.Sleep(holdOffer - 500*time.Millisecond)
+		time.Sleep(8 * time.Second)
 		f.wantOffer("soon", conn.next(), -1)
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(2 * time.Second)
 		f.wantOffer("after 10 seconds", conn.next(), 2)
 	})
 }
@@ -430,112 +416,154 @@ func TestConfigThatWasSentLastCounts(t *testing.T) {
 	}
 }
 
-// The OpenTelemetry Supervisor reports FAILED for the new config, and then APPLIED for the older one.
-func TestRefusedConfigStaysRefused(t *testing.T) {
-	f := newFixture(t)
-	conn := newConn()
-	c := f.connect("a", conn)
-	defer c.OnConnectionClose(conn)
-	n := uint64(1)
-	say := func(changes ...func(*protobufs.AgentToServer)) int {
-		f.say(c, conn, message(n, changes...))
-		n++
-		return offered(conn.next())
-	}
-	say(status(1, applied, ""), health(true, ""))
-	f.publish("02")
-	f.wantOffer("new", conn.next(), 2)
-	offers := 0
-	for range 50 {
-		for _, s := range []func(*protobufs.AgentToServer){status(2, applying, ""), status(2, failed, "crash"), status(1, applied, "")} {
-			if say(short, s) != -1 {
-				offers++
-			}
-		}
-		f.wait(6 * time.Second)
-	}
-	if a := f.agent(); offers != 0 || a.State != agents.Refused || a.Reason != "crash" || a.Running.Hash != "01" {
-		t.Errorf("%d offers of a config that the agent refused: %+v", offers, a)
-	}
-	f.wait(24 * time.Hour)
-	if say(short) != -1 {
-		t.Error("nobody asked for a new check")
-	}
-	f.publish("03")
-	f.wantOffer("another config", conn.next(), 3)
-	f.publish("02")
-	f.wantOffer("back to the refused one", conn.next(), 2)
-	if a := f.agent(); a.State != agents.Waiting || a.Reason != "" {
-		t.Errorf("another config was wanted in between: %+v", a)
-	}
-}
-
-// The agent wants a new check, but gets no answer, or does not say what came out.
-func TestSecondOfferOfARefusedConfigIsLost(t *testing.T) {
-	f := newFixture(t)
-	f.poll("a", message(1))
-	f.poll("a", message(2, short, status(1, failed, "no")))
-	f.wait(retryAfter)
-	f.wantOffer("new check", f.poll("a", message(3, short, noConfig)), 1)
-	f.wait(retryAfter - time.Second)
-	f.wantOffer("in the first hour", f.poll("a", message(4, short)), -1)
-	f.wait(time.Second)
-	f.wantOffer("after it", f.poll("a", message(5, short)), 1)
-	f.poll("a", message(6, short, status(1, failed, "no")))
-	f.wait(24 * time.Hour)
-	f.wantOffer("refused again", f.poll("a", message(7, short)), -1)
-}
-
-// An agent that changed may take a config that it refused before.
-func TestRefusedConfigIsCheckedAgain(t *testing.T) {
+// A refused config comes again after 1 h, 2 h, 4 h and so on, whatever the agent says.
+func TestRefusedConfigComesAgainLater(t *testing.T) {
 	again := func(m *protobufs.AgentToServer) { m.InstanceUid = uid2 }
-	for name, tt := range map[string]struct {
-		after  time.Duration
-		change []func(*protobufs.AgentToServer)
-		want   bool
-	}{
-		"goes back at once":             {time.Second, []func(*protobufs.AgentToServer){short, status(1, applied, "")}, false},
-		"has no config now":             {time.Second, []func(*protobufs.AgentToServer){short, noConfig}, true},
-		"another one some time later":   {10 * time.Minute, []func(*protobufs.AgentToServer){short, status(1, applied, "")}, true},
-		"starts with the old one":       {time.Second, []func(*protobufs.AgentToServer){again, status(1, applied, "")}, true},
-		"starts and refuses":            {time.Second, []func(*protobufs.AgentToServer){again, status(2, failed, "no")}, false},
-		"only its health":               {10 * time.Minute, []func(*protobufs.AgentToServer){short, health(true, "")}, false},
-		"tries again without an offer":  {10 * time.Minute, []func(*protobufs.AgentToServer){short, status(2, applying, "")}, false},
-		"starts two hours later":        {2 * time.Hour, []func(*protobufs.AgentToServer){again, status(1, applied, "")}, true},
-		"has no config two hours later": {2 * time.Hour, []func(*protobufs.AgentToServer){short, noConfig}, true},
+	for name, says := range map[string][]func(*protobufs.AgentToServer){
+		"nothing":                 {short},
+		"still no":                {short, status(2, failed, "no")},
+		"its health":              {short, health(true, "")},
+		"it tries":                {short, status(2, applying, "")},
+		"it went back":            {short, status(1, applied, "")},
+		"it has no config":        {short, noConfig},
+		"it started with the old": {again, status(1, applied, "")},
+		"it started without":      {again, noConfig},
 	} {
 		f := newFixture(t)
 		f.poll("a", message(1, status(1, applied, "")))
 		f.publish("02")
+		f.wantOffer("new config", f.poll("a", message(2, short)), 2)
+		f.poll("a", message(3, short, status(2, failed, "no")))
+		var hours []string
+		for i := range uint64(6 * 24 * 6) { // every 10 minutes for 6 days
+			f.wait(10 * time.Minute)
+			if offered(f.poll("a", message(4+i, says...))) == 2 {
+				hours = append(hours, fmt.Sprint(f.now().Sub(f.start).Hours()))
+			}
+			if a := f.agent(); a.State != agents.Refused || a.Reason != "no" {
+				t.Fatalf("%s: %+v", name, a)
+			}
+		}
+		if got, want := strings.Join(hours, " "), "1 3 7 15 31 55 79 103 127"; got != want {
+			t.Errorf("%s: offers after %s hours, want %s", name, got, want)
+		}
+		f.poll("a", message(9999, short, status(2, applied, "")))
+		if a := f.agent(); a.State != agents.Active || a.Reason != "" {
+			t.Errorf("%s: it took it after all: %+v", name, a)
+		}
+	}
+}
+
+// The OpenTelemetry Supervisor starts its agent new for each try, and then goes back to the older config.
+func TestAgentThatGoesBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.now = time.Now
+		conn := newConn()
+		c := f.connect("a", conn)
+		defer c.OnConnectionClose(conn)
+		n, offers := uint64(1), 0
+		say := func(changes ...func(*protobufs.AgentToServer)) {
+			f.say(c, conn, message(n, changes...))
+			n++
+		}
+		say(status(1, applied, ""))
+		f.publish("02")
+		for start := time.Now(); time.Since(start) < 24*time.Hour; time.Sleep(30 * time.Second) {
+			for m := conn.next(); m != nil; m = conn.next() {
+				if offered(m) == 2 {
+					offers++
+					say(short, status(2, applying, ""))
+					say(short, status(2, failed, "crash"))
+					say(short, status(1, applied, ""))
+				}
+			}
+		}
+		if a := f.agent(); offers != 5 || a.State != agents.Refused || a.Reason != "crash" || a.Running.Hash != "01" {
+			t.Errorf("%d offers in a day: %+v", offers, a)
+		}
+	})
+}
+
+// 02 is refused, then 03 is wanted for a while, and then 02 again.
+func TestRefusedConfigAfterAnotherOne(t *testing.T) {
+	refused := func(f *fixture) {
+		f.poll("a", message(1, status(1, applied, "")))
+		f.publish("02")
 		f.poll("a", message(2, short))
 		f.poll("a", message(3, short, status(2, failed, "no")))
-		f.wait(tt.after)
-		tt.change = append(tt.change, func(m *protobufs.AgentToServer) { m.SequenceNum = 4 })
-		now := offered(f.poll("a", message(4, tt.change...)))
-		uid := func(m *protobufs.AgentToServer) {
-			*m = *message(m.SequenceNum, append(tt.change, short, func(n *protobufs.AgentToServer) { n.SequenceNum, n.RemoteConfigStatus = m.SequenceNum, nil })...)
-		}
-		if want := tt.want && tt.after >= retryAfter; (now == 2) != want {
-			t.Errorf("%s: offered %v, want %v", name, now, want)
-		}
-		if now == 2 {
-			f.poll("a", message(5, uid))
-			f.poll("a", message(6, uid, status(2, failed, "still no")))
-			f.poll("a", message(7, uid, noConfig))
-		} else {
-			f.wait(retryAfter - tt.after - time.Second)
-			f.wantOffer(name+", in the first hour", f.poll("a", message(5, uid)), -1)
-			f.wait(time.Second)
-			if later := offered(f.poll("a", message(6, uid))); (later == 2) != tt.want {
-				t.Errorf("%s: offered %v after an hour, want %v", name, later, tt.want)
+		f.wait(30 * time.Minute)
+		f.publish("03")
+	}
+	for name, tt := range map[string]struct {
+		between func(f *fixture)
+		answer  bool
+	}{
+		"the agent is away":        {func(*fixture) {}, false},
+		"no answer to the offer":   {func(f *fixture) { f.poll("a", message(4, short)) }, false},
+		"the other one is applied": {func(f *fixture) { f.poll("a", message(4, short, status(3, applied, ""))) }, true},
+		"the other one is refused": {func(f *fixture) { f.poll("a", message(4, short, status(3, failed, "also no"))) }, true},
+	} {
+		f := newFixture(t)
+		refused(f)
+		tt.between(f)
+		f.publish("02")
+		a := f.agent()
+		if tt.answer {
+			if a.State != agents.Waiting {
+				t.Errorf("%s: %+v", name, a)
 			}
-			f.poll("a", message(7, uid))
+			f.wantOffer(name, f.poll("a", message(5, short)), 2)
+			continue
 		}
-		if f.agent().State != agents.Refused {
-			t.Errorf("%s: %+v", name, f.agent())
+		if a.State != agents.Refused || a.Reason != "no" {
+			t.Errorf("%s: %+v", name, a)
 		}
-		f.wait(retryAfter - time.Second)
-		f.wantOffer(name+", at most once an hour", f.poll("a", message(8, uid)), -1)
+		f.wantOffer(name+", before the next try", f.poll("a", message(5, short)), -1)
+		f.wait(30 * time.Minute)
+		f.wantOffer(name+", next try", f.poll("a", message(6, short)), 2)
+	}
+}
+
+// The clock was in the future when the agent refused a config.
+func TestRefusedWithAWrongClock(t *testing.T) {
+	f := newFixture(t)
+	f.wait(10 * 365 * 24 * time.Hour)
+	f.poll("a", message(1))
+	f.poll("a", message(2, short, status(1, failed, "no")))
+	f.wait(-10 * 365 * 24 * time.Hour)
+	f.wantOffer("the time is not known", f.poll("a", message(3, short)), 1)
+	f.wantOffer("now it is", f.poll("a", message(4, short)), -1)
+}
+
+// The Java client counts a poll that did not arrive.
+func TestLostPollChangesNoState(t *testing.T) {
+	f := newFixture(t)
+	full := []func(*protobufs.AgentToServer){status(1, applied, ""), health(true, "")}
+	f.poll("a", message(1, full...))
+	ask := false
+	for n := uint64(2); n < 3000; n++ {
+		if n%20 == 0 || n%50 == 1 {
+			n++ // lost
+		}
+		says := []func(*protobufs.AgentToServer){short}
+		if ask {
+			says = full
+		}
+		f.wait(30 * time.Second)
+		ask = f.poll("a", message(n, says...)).Flags == fullAsk
+	}
+	if lines := strings.Count(f.log.String(), "agent state"); lines != 2 { // waiting, active
+		t.Errorf("%d changes of the state:\n%.2000s", lines, f.log)
+	}
+	f.poll("a", message(5000, short))
+	f.wait(maxMissing - time.Second)
+	if f.poll("a", message(5001, short)); f.agent().State != agents.Active {
+		t.Error("the question is not open for a minute")
+	}
+	f.wait(time.Second)
+	if f.poll("a", message(5002, short)); f.agent().State != agents.Applied {
+		t.Error("nobody knows the health")
 	}
 }
 
@@ -672,15 +700,11 @@ func (f *fixture) connect(name string, conn *fakeConn) types.ConnectionCallbacks
 	return callbacks
 }
 
-// upgrade is the part before the WebSocket is there. In the server the end of the connection gives the
-// place back.
+// upgrade is the part before the WebSocket is there.
 func (f *fixture) upgrade(name string) types.ConnectionCallbacks {
-	place := f.enter(name)
+	place := f.enter(name, &f.link)
 	r, _ := http.NewRequestWithContext(context.WithValue(f.t.Context(), placeKey{}, place), "GET", "/", nil)
-	callbacks := f.connecting(r).ConnectionCallbacks
-	end := callbacks.OnConnectionClose
-	callbacks.OnConnectionClose = func(conn types.Connection) { place.back(); end(conn) }
-	return callbacks
+	return f.connecting(r).ConnectionCallbacks
 }
 
 func (f *fixture) say(c types.ConnectionCallbacks, conn *fakeConn, m *protobufs.AgentToServer) {
@@ -744,9 +768,6 @@ func TestNewConnectionClosesTheOldOne(t *testing.T) {
 	if f.agent().Open {
 		t.Error("now it is away")
 	}
-	if p := f.peers["a"]; p.places != 0 || p.current != nil {
-		t.Errorf("peer: %+v", p)
-	}
 }
 
 func TestHTTPAfterWebSocket(t *testing.T) {
@@ -767,8 +788,7 @@ func TestHTTPAfterWebSocket(t *testing.T) {
 func TestOnlyTheNewestConnectionCounts(t *testing.T) {
 	f := newFixture(t)
 	goodbye := func(m *protobufs.AgentToServer) { m.AgentDisconnect = &protobufs.AgentDisconnect{} }
-	late := f.enter("a")
-	defer late.back()
+	late := f.enter("a", &f.link)
 	lateSocket := f.upgrade("a")
 	conn, lateConn := newConn(), newConn()
 	c := f.connect("a", conn)
@@ -881,8 +901,8 @@ func TestWriteThatHangsIsEnded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn := newConn()
 		conn.block = make(chan struct{})
-		ss := newSession(&place{name: "a"}, conn)
-		go ss.write(func(*protobufs.ServerToAgent) time.Duration { return 0 })
+		ss := newSession(place{name: "a"}, conn)
+		go ss.write(func(*protobufs.ServerToAgent) {})
 		ss.reply(&protobufs.ServerToAgent{})
 		time.Sleep(sendTimeout - time.Second)
 		synctest.Wait()
@@ -939,108 +959,229 @@ func post(t *testing.T, url, authorization string, body io.Reader) (status int, 
 	return response.StatusCode, response.Header
 }
 
-func TestWrongLoginStopsNobody(t *testing.T) {
+func TestWrongLogin(t *testing.T) {
 	f := newFixture(t)
-	f.refuseAfter = time.Second
 	url := f.listen()
-	start := time.Now()
-	var group sync.WaitGroup
 	for _, header := range []string{basic("a", "SECRET-wrong-0123456789"), "Bearer SECRET", basic("SECRET-as-a-name", "x"), ""} {
-		group.Go(func() {
-			status, header := post(t, url, header, nil)
-			if status != http.StatusUnauthorized || header.Get("WWW-Authenticate") == "" {
-				t.Errorf("status %d", status)
-			}
-			if time.Since(start) < time.Second {
-				t.Error("a wrong login must be answered late")
-			}
-		})
+		status, header := post(t, url, header, nil)
+		if status != http.StatusUnauthorized || header.Get("WWW-Authenticate") == "" {
+			t.Errorf("status %d", status)
+		}
 	}
-	for f.WrongLogins.Load() < 4 {
-		time.Sleep(time.Millisecond)
+	if status, _ := post(t, url, basic("a", tokenA), nil); status != http.StatusOK {
+		t.Errorf("a good login: status %d", status)
 	}
-	if status, _ := post(t, url, basic("a", tokenA), nil); status != http.StatusOK || time.Since(start) > 900*time.Millisecond {
-		t.Errorf("a good login: status %d after %v", status, time.Since(start))
-	}
-	group.Wait()
-	if log := f.log.String(); strings.Contains(log, "SECRET") || strings.Count(log, "wrong login") != 1 {
-		t.Errorf("log:\n%s", log)
+	if log := f.log.String(); f.WrongLogins.Load() != 4 || strings.Contains(log, "SECRET") || strings.Count(log, "wrong login") != 1 {
+		t.Errorf("%d wrong logins, log:\n%s", f.WrongLogins.Load(), log)
 	}
 }
 
-func TestShortestPath(t *testing.T) {
-	f := newFixture(t)
-	if _, err := New("/", f.store, f.tokens, f.Server.log); err != nil {
-		t.Error(err)
-	}
-}
-
+// What is not a right login gets its answer and is closed at once.
 func TestWrongLoginDoesNotHoldItsConnection(t *testing.T) {
 	f := newFixture(t)
-	address := strings.TrimSuffix(strings.TrimPrefix(f.listen(), "http://"), "/v1/opamp")
+	address := f.listenTCP()
 	for _, request := range []string{
 		"POST /v1/opamp HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n", // and nothing more
 		"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n",
 		"GET /v1/opamp HTTP/1.1\r\nHost: x\r\n\r\n",
 		"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+		"GET //x HTTP/1.1\r\nHost: x\r\n\r\n",
+		"GET /v1/../x HTTP/1.1\r\nHost: x\r\nAuthorization: " + basic("a", tokenA) + "\r\n\r\n",
+		"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n",
 	} {
-		conn, err := net.Dial("tcp", address)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = conn.Close() }()
+		conn := dial(t, address)
+		start := time.Now()
 		fmt.Fprint(conn, request)
 		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		answer, err := io.ReadAll(conn)
-		if err != nil || !strings.HasPrefix(string(answer), "HTTP/1.1 40") || !strings.Contains(string(answer), "Connection: close") {
-			t.Errorf("%q: answer %q, error %v", request, answer, err)
+		if err != nil || !strings.HasPrefix(string(answer), "HTTP/1.1 40") || time.Since(start) > 2*time.Second {
+			t.Errorf("%q: answer %q after %v, error %v", request, answer, time.Since(start), err)
 		}
 	}
 }
 
-func TestLimitOfAllConnections(t *testing.T) {
+func dial(t *testing.T, address string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// listenTCP gives the address without the rest of the URL.
+func (f *fixture) listenTCP() string {
+	return strings.TrimSuffix(strings.TrimPrefix(f.listen(), "http://"), "/v1/opamp")
+}
+
+const pollRequest = "POST /v1/opamp HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\n"
+
+// Strangers without a login cannot keep an agent away.
+func TestAgentAmongStrangers(t *testing.T) {
 	f := newFixture(t)
-	if f.maxOpen < 2*maxConnections+50 {
-		t.Errorf("%d connections are too few for 2 agents and some more", f.maxOpen)
-	}
-	f.maxOpen = 3
-	address := strings.TrimSuffix(strings.TrimPrefix(f.listen(), "http://"), "/v1/opamp")
-	var conns []net.Conn
-	for range 4 {
-		conn, err := net.Dial("tcp", address)
-		if err != nil {
-			t.Fatal(err)
+	address := f.listenTCP()
+	login := "Authorization: " + basic("a", tokenA) + "\r\n\r\n"
+	poll := func(name string) {
+		start := time.Now()
+		conn := dial(t, address)
+		fmt.Fprint(conn, pollRequest+login)
+		_ = conn.SetReadDeadline(start.Add(10 * time.Second))
+		answer := make([]byte, 12)
+		_, err := io.ReadFull(conn, answer)
+		t.Logf("%s: %q after %v", name, answer, time.Since(start))
+		if string(answer) != "HTTP/1.1 200" || time.Since(start) > 2*time.Second {
+			t.Errorf("error %v", err)
 		}
-		defer func() { _ = conn.Close() }()
-		conns = append(conns, conn)
 	}
-	fmt.Fprint(conns[3], "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-	_ = conns[3].SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	if n, err := conns[3].Read(make([]byte, 10)); err == nil {
-		t.Errorf("%d bytes on a connection that is one too many", n)
+	for range 1500 {
+		dial(t, address)
 	}
-	_ = conns[0].Close()
-	_ = conns[3].SetReadDeadline(time.Now().Add(10 * time.Second))
-	if _, err := conns[3].Read(make([]byte, 10)); err != nil {
-		t.Errorf("after another one ended: %v", err)
+	poll("1500 silent connections")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var strangers sync.WaitGroup
+	for range 1000 {
+		strangers.Go(func() {
+			for ctx.Err() == nil {
+				if conn, err := net.Dial("tcp", address); err == nil {
+					fmt.Fprint(conn, pollRequest+"\r\n")
+					_, _ = io.Copy(io.Discard, conn)
+					_ = conn.Close()
+				}
+			}
+		})
+	}
+	for f.WrongLogins.Load() < 2000 {
+		time.Sleep(time.Millisecond)
+	}
+	for range 3 {
+		poll("1000 wrong logins at a time too")
+	}
+	cancel()
+	strangers.Wait()
+}
+
+// An agent has 4 connections at most: a new one closes the one that was used last before all others.
+func TestLinksOfOneAgent(t *testing.T) {
+	f := newFixture(t)
+	address := f.listenTCP()
+	poll := func(conn net.Conn, authorization string) string {
+		fmt.Fprint(conn, pollRequest+"Authorization: "+authorization+"\r\n\r\n")
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			return "closed"
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		return response.Status
+	}
+	other := dial(t, address)
+	var conns []net.Conn
+	for i := range 3 * maxLinks {
+		conns = append(conns, dial(t, address))
+		for _, conn := range []net.Conn{conns[i], conns[0]} { // the first one stays in use
+			if got := poll(conn, basic("a", tokenA)); got != "200 OK" {
+				t.Fatalf("connection %d: %s", i, got)
+			}
+		}
+		if got := poll(other, basic("b", tokenB)); got != "200 OK" {
+			t.Fatalf("another agent: %s", got)
+		}
+	}
+	open := 0
+	for _, conn := range conns {
+		_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		if _, err := conn.Read(make([]byte, 1)); errors.Is(err, os.ErrDeadlineExceeded) {
+			open++
+		}
+	}
+	if open != maxLinks {
+		t.Errorf("%d connections are open", open)
+	}
+
+	// Behind a proxy the next request on a connection can be from another agent.
+	for range 2 * maxLinks {
+		conn := dial(t, address)
+		if one, two := poll(conn, basic("a", tokenA)), poll(conn, basic("b", tokenB)); one != "200 OK" || two != "200 OK" {
+			t.Errorf("two agents on one connection: %s, %s", one, two)
+		}
+	}
+	for name, p := range f.peers {
+		f.mu.Lock()
+		if len(p.links) > maxLinks {
+			t.Errorf("%s has %d links", name, len(p.links))
+		}
+		f.mu.Unlock()
+	}
+}
+
+// A connection can break just before its request is let in. Then nothing takes its link away later.
+func TestLinkThatIsClosedAlready(t *testing.T) {
+	f := newFixture(t)
+	for range 3 * maxLinks {
+		conn, _ := net.Pipe()
+		f.enter("a", &link{Conn: conn, end: func() {}})
+	}
+	if n := len(f.peers["a"].links); n > maxLinks {
+		t.Errorf("%d links", n)
+	}
+}
+
+func TestLimitOfAllConnections(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := &linkListener{Listener: inner, server: newFixture(t).Server, room: make(chan struct{}, 2)}
+	defer func() { _ = listener.Close() }()
+	accepted := make(chan net.Conn, 5)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				close(accepted)
+				return
+			}
+			accepted <- conn
+		}
+	}()
+	for range 5 {
+		dial(t, inner.Addr().String())
+	}
+	first := <-accepted
+	<-accepted
+	select {
+	case <-accepted:
+		t.Error("one connection too many")
+	case <-time.After(50 * time.Millisecond):
+	}
+	_ = first.Close()
+	_ = first.Close() // the library and the server both do it
+	<-accepted
+	select {
+	case <-accepted:
+		t.Error("the place was given back two times")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
 const upgradeRequest = "GET /v1/opamp HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
 	"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n"
 
-// A WebSocket keeps the place that its request took, also in the moment when the request ended and the
-// library did not start with it yet.
-func TestPlacesOfWebSockets(t *testing.T) {
+// A WebSocket is a link too, also in the moment when its request ended and the library did not start with
+// it yet.
+func TestLinksOfWebSockets(t *testing.T) {
 	f := newFixture(t)
 	url := f.listen()
 	address := strings.TrimSuffix(strings.TrimPrefix(url, "http://"), "/v1/opamp")
-	places := func(want int) {
+	links := func(want int) {
 		t.Helper()
-		count := func() int { f.mu.Lock(); defer f.mu.Unlock(); return f.peer("a").places }
+		count := func() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.peer("a").links) }
 		for start := time.Now(); count() != want; time.Sleep(time.Millisecond) {
 			if time.Since(start) > 5*time.Second {
-				t.Fatalf("%d places, want %d", count(), want)
+				t.Fatalf("%d links, want %d", count(), want)
 			}
 		}
 	}
@@ -1064,7 +1205,7 @@ func TestPlacesOfWebSockets(t *testing.T) {
 		_, _ = io.ReadAll(conn)
 		_ = conn.Close()
 	}
-	places(0)
+	links(0)
 	for range 10 { // not a WebSocket at all
 		conn := send("GET /v1/opamp HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + login + "\r\n")
 		if got := answered(conn); got != "HTTP/1.1 400" {
@@ -1072,68 +1213,21 @@ func TestPlacesOfWebSockets(t *testing.T) {
 		}
 		_ = conn.Close()
 	}
-	places(0)
+	links(0)
 
 	first := send(upgradeRequest + login + "\r\n")
 	if got := answered(first); got != "HTTP/1.1 101" {
 		t.Fatalf("answer %q", got)
 	}
-	places(1)
+	links(1)
 	second := send(upgradeRequest + login + "\r\n")
 	if got := answered(second); got != "HTTP/1.1 101" {
 		t.Fatalf("answer %q", got)
 	}
-	places(1) // the first one is closed
+	links(1) // the first one is closed
 	_ = second.Close()
 	_ = first.Close()
-	places(0)
-}
-
-// An upgraded request counts until its connection is closed, not until its handler ends.
-func TestPlaceIsGivenBackOnce(t *testing.T) {
-	f := newFixture(t)
-	var conns []net.Conn
-	f.handler = func(w http.ResponseWriter, _ *http.Request) { // as the library, but it does not go on
-		conn, _, err := http.NewResponseController(w).Hijack()
-		if err != nil {
-			t.Error(err)
-		}
-		conns = append(conns, conn)
-	}
-	request := func() int {
-		r, _ := http.NewRequestWithContext(t.Context(), "GET", "/", nil)
-		r.Header.Set("Authorization", basic("a", tokenA))
-		w := &hijackable{ResponseRecorder: httptest.NewRecorder()}
-		conn, end := net.Pipe()
-		w.conn = conn
-		t.Cleanup(func() { _ = end.Close() })
-		f.serve(w, r)
-		return w.Code
-	}
-	for range 2 {
-		for i := range maxConnections {
-			if status := request(); status != http.StatusOK {
-				t.Errorf("connection %d: status %d", i+1, status)
-			}
-		}
-		if status := request(); status != http.StatusServiceUnavailable {
-			t.Errorf("one connection too many: status %d", status)
-		}
-		for _, conn := range conns {
-			_ = conn.Close()
-			_ = conn.Close() // the library and the server both do it
-		}
-		conns = nil
-	}
-}
-
-type hijackable struct {
-	*httptest.ResponseRecorder
-	conn net.Conn
-}
-
-func (h *hijackable) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return h.conn, bufio.NewReadWriter(bufio.NewReader(h.conn), bufio.NewWriter(h.conn)), nil
+	links(0)
 }
 
 func TestLimits(t *testing.T) {
@@ -1144,31 +1238,6 @@ func TestLimits(t *testing.T) {
 	}
 	if status, _ := post(t, url, basic("a", tokenA), strings.NewReader("\xff\xff")); status != http.StatusBadRequest {
 		t.Errorf("not a message: status %d", status)
-	}
-	var writers []*io.PipeWriter
-	var group sync.WaitGroup
-	for range maxConnections {
-		body, writer := io.Pipe()
-		writers = append(writers, writer)
-		group.Go(func() { post(t, url, basic("a", tokenA), body) })
-	}
-	busy := func() int { f.mu.Lock(); defer f.mu.Unlock(); return f.peer("a").places }
-	for busy() < maxConnections {
-		time.Sleep(time.Millisecond)
-	}
-	status, header := post(t, url, basic("a", tokenA), nil)
-	if status != http.StatusServiceUnavailable || header.Get("Retry-After") == "" {
-		t.Errorf("one connection too many: status %d", status)
-	}
-	if status, _ := post(t, url, basic("b", tokenB), nil); status != http.StatusOK {
-		t.Errorf("another agent: status %d", status)
-	}
-	for _, writer := range writers {
-		_ = writer.Close()
-	}
-	group.Wait()
-	for busy() > 0 {
-		time.Sleep(time.Millisecond)
 	}
 	if status, _ := post(t, strings.TrimSuffix(url, "/opamp"), "", nil); status != http.StatusNotFound {
 		t.Errorf("another path: status %d", status)

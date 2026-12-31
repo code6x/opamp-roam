@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io/fs"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -75,6 +73,10 @@ type fixture struct {
 }
 
 func start(dir string, allow config.Allow, src *fakeSource) *fixture {
+	return startVersion("v1", dir, allow, src)
+}
+
+func startVersion(version, dir string, allow config.Allow, src *fakeSource) *fixture {
 	cfg := &config.Config{
 		StateDir: dir,
 		Source:   config.Source{Poll: time.Minute},
@@ -82,7 +84,7 @@ func start(dir string, allow config.Allow, src *fakeSource) *fixture {
 		Profiles: map[string]config.Profile{"p": {Files: []config.File{{File: "c.json", Type: "application/json", Allow: allow}}}},
 	}
 	f := &fixture{}
-	f.Follower = New(cfg, src, slog.New(slog.NewTextHandler(&f.log, nil)), func(revision string, configs map[string]*render.Config) {
+	f.Follower = New(cfg, src, version, slog.New(slog.NewTextHandler(&f.log, nil)), func(revision string, configs map[string]*render.Config) {
 		f.usedMu.Lock()
 		defer f.usedMu.Unlock()
 		f.used = append(f.used, revision+"="+string(configs["a"].Files[0].Body))
@@ -261,112 +263,104 @@ func copyState(t *testing.T, dir string) string {
 	return left
 }
 
-// rendering runs a follower that hangs in the render of a revision, and then does something.
-func rendering(t *testing.T, f *fixture, revision string, step func(stop func())) {
+// killed runs a follower until it renders the revision with this body, and returns the state that a
+// program leaves when it ends just then.
+func killed(t *testing.T, f *fixture, body string) (dir string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	hangs, goOn, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	f.render = func(cfg *config.Config, files map[string][]byte) (map[string]*render.Config, error) {
-		if string(files["p/base/c.json"]) == revision {
+		if string(files["p/base/c.json"]) == body {
 			close(hangs)
 			<-goOn
 		}
 		return render.Render(cfg, files)
 	}
 	go func() { f.Run(ctx); close(done) }()
-	<-hangs
-	step(cancel)
-	close(goOn)
+	select {
+	case <-hangs:
+	case <-time.After(time.Hour):
+		t.Fatalf("the revision was not rendered in an hour:\n%s", &f.log)
+	}
+	dir = copyState(t, f.cfg.StateDir)
 	cancel()
+	close(goOn)
 	<-done
+	return dir
 }
 
 func TestRevisionThatEndsTheProgram(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
 		start(dir, all, &fakeSource{revision: "r1", body: "1"}).during(t, time.Second, nil)
-		rendering(t, start(dir, all, &fakeSource{revision: "r2", body: "2"}), "2", func(func()) { dir = copyState(t, dir) })
-
-		for range 3 { // each start leaves the mark for the next one
-			src := &fakeSource{revision: "r2", body: "2"}
+		src := &fakeSource{revision: "r2", body: "2"}
+		for range maxTries {
+			dir = killed(t, start(dir, all, src), "2")
+		}
+		for range 3 { // it stays so
 			f := start(dir, all, src)
 			f.during(t, 10*time.Minute, func() {
 				f.wantUsed(t, "r1=1")
-				if s := f.Status(); s.Revision != "r1" || s.RefusedRevision != "r2" || !strings.Contains(s.RefusedReason, "ended while it checked") {
+				if s := f.Status(); s.Revision != "r1" || s.RefusedRevision != "r2" || !strings.Contains(s.RefusedReason, "ended 2 times") {
 					t.Errorf("status: %+v", s)
 				}
+				src.give("r3", "3", nil)
+				pass(time.Minute)
+				src.give("r2", "2", nil)
+				pass(time.Minute)
+				f.wantUsed(t, "r1=1", "r3=3")
+				src.give("r1", "1", nil)
+				pass(time.Minute)
+				src.give("r2", "2", nil)
 			})
 		}
-		src := &fakeSource{revision: "r2", body: "2"}
-		f := start(dir, all, src)
-		f.during(t, time.Second, func() {
-			src.give("r3", "3", nil)
-			pass(time.Minute)
-			src.give("r2", "2", nil)
-			pass(time.Minute)
-			f.wantUsed(t, "r1=1", "r3=3", "r2=2") // a new revision takes the mark away
-		})
+		f := startVersion("v2", dir, all, src)
+		f.during(t, time.Second, func() { f.wantUsed(t, "r2=2") })
 	})
 }
 
-// A kill after the render has nothing to do with the revision.
-func TestNoMarkAfterTheRender(t *testing.T) {
+// A power cut has nothing to do with the revision.
+func TestOnePowerCutDoesNoHarm(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
-		src := &fakeSource{revision: "r1", body: "1"}
-		check := func() {
-			if _, err := os.Stat(filepath.Join(dir, triedFile)); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("the mark is there: %v", err)
-			}
+		start(dir, all, &fakeSource{revision: "r1", body: "1"}).during(t, time.Second, nil)
+		src := &fakeSource{revision: "r2", body: "2"}
+		dir = killed(t, start(dir, all, src), "2")
+		dir = killed(t, start(dir, all, &fakeSource{err: errors.New("no network")}), "1")
+		for range 3 { // a try that ends well takes the count back
+			f := start(dir, all, src)
+			f.during(t, time.Second, func() { f.wantUsed(t, "r2=2") })
+			dir = killed(t, start(dir, all, src), "2")
 		}
-		start(dir, all, src).during(t, time.Second, func() {
-			check()
-			src.give("r2", "{", nil)
-			pass(time.Minute)
-			check()
-		})
-		start(dir, all, &fakeSource{err: errors.New("no network")}).during(t, time.Second, check)
 	})
 }
 
 func TestSavedRevisionThatEndsTheProgram(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
-		down := errors.New("no network")
+		down := &fakeSource{err: errors.New("no network")}
 		start(dir, all, &fakeSource{revision: "r1", body: "1"}).during(t, time.Second, nil)
-		rendering(t, start(dir, all, &fakeSource{err: down}), "1", func(func()) { dir = copyState(t, dir) })
-		f := start(dir, all, &fakeSource{err: down})
+		for range maxTries {
+			dir = killed(t, start(dir, all, down), "1")
+		}
+		f := start(dir, all, down)
 		f.during(t, time.Second, func() { f.wantUsed(t) })
 	})
 }
 
-func TestStopLeavesNoMark(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		dir := t.TempDir()
-		src := &fakeSource{revision: "r1", body: "1"}
-		rendering(t, start(dir, all, src), "1", func(stop func()) {
-			stop()
-			synctest.Wait()
-			dir = copyState(t, dir) // killed, because the render takes too long
-		})
-		f := start(dir, all, src)
-		f.during(t, time.Second, func() { f.wantUsed(t, "r1=1") })
-	})
-}
-
-// The first try has a limit of time. It is for the source, not for the render, and it is no stop.
-func TestSlowRenderKeepsItsMark(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		dir := t.TempDir()
-		src := &fakeSource{revision: "r1", body: "1"}
-		rendering(t, start(dir, all, src), "1", func(func()) {
-			pass(2 * firstTry)
-			dir = copyState(t, dir)
-		})
-		f := start(dir, all, src)
-		f.during(t, time.Second, func() { f.wantUsed(t) })
-	})
+// A panic unwinds the program, and may not take the count back on its way.
+func TestPanicIsCounted(t *testing.T) {
+	dir := t.TempDir()
+	f := start(dir, all, nil)
+	f.render = func(*config.Config, map[string][]byte) (map[string]*render.Config, error) { panic("a fault") }
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = f.check(&source.Snapshot{Revision: "r1"})
+	}()
+	if again := start(dir, all, nil); again.tries.Count["r1"] != 1 {
+		t.Errorf("tries: %+v", again.tries)
+	}
 }
 
 func TestSavedRevisionOfAnotherSource(t *testing.T) {

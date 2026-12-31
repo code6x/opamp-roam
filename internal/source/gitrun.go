@@ -114,10 +114,11 @@ func (g *Git) env(token string) []string {
 		{"http.lowSpeedLimit", "1000"},
 		{"http.lowSpeedTime", "30"},
 		{"init.defaultBranch", "main"},
-		// What comes in goes to the disk at once and is not kept in memory: a small pack can hold a huge
-		// file.
+		// A small pack can hold huge files. So what comes in goes to the disk at once and is not kept in
+		// memory, and files that are stored as a difference are put together one after the other.
 		{"fetch.unpackLimit", "1"},
 		{"core.bigFileThreshold", "1m"},
+		{"pack.threads", "1"},
 		// The clean-up after a fetch must not go on in the background.
 		{"gc.autoDetach", "false"},
 		{"maintenance.autoDetach", "false"},

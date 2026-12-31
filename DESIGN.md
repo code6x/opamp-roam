@@ -112,7 +112,8 @@ So that an agent reads the same keys as the server, a file with a list in `allow
 - a YAML key without quotes that some YAML versions do not read as a text (`on`, `yes`, `~`, `1_000`), an alias, an
   anchor or `<<`.
 
-An alias, a list or an object as a key is an error in every YAML file.
+An alias, a list or an object as a key is an error in every YAML file. A merged YAML file has 50,000 keys and values at
+most.
 
 The check runs on the rendered file of each agent, and on each layer file alone, so a wrong key is found also when a
 later layer hides it.
@@ -158,8 +159,8 @@ once, and the connection is closed. Tokens are long and random, so there is noth
 - **A new connection of the same agent** closes the older one: a roaming device often comes back before the old
   connection is found dead.
 - **Not used:** connection settings offers, packages, commands, custom messages.
-- Limits: 1 MiB for a message, 4 connections for one agent while one is replaced, 10 seconds for the header, 2000
-  connections in all. For more protection the server needs a proxy in front of it.
+- Limits: 1 MiB for a message, 4 connections for one agent (a fifth closes the oldest), 10 seconds for the header,
+  2000 connections in all. For more protection the server needs a proxy in front of it.
 
 ## State of an agent
 

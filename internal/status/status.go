@@ -44,10 +44,14 @@ type Agent struct {
 func NewAgent(a *agents.Agent, profile string, now time.Time) Agent {
 	healthy, health := a.Healthy, a.Health
 	if a.Incomplete {
-		healthy, health = nil, "not known: a message of the agent is missing"
+		healthy, health = nil, "not known: messages of the agent are missing"
+	}
+	reason := ""
+	if a.State == agents.Refused {
+		reason = a.Reason // else it is about another config
 	}
 	return Agent{
-		Name: a.Name, Profile: profile, State: a.State, Reason: a.Reason, Healthy: healthy, Health: health,
+		Name: a.Name, Profile: profile, State: a.State, Reason: reason, Healthy: healthy, Health: health,
 		Connected: a.Connected(now), LastContact: a.LastContact, Version: a.Version, Wanted: a.Wanted, Running: a.Running,
 	}
 }

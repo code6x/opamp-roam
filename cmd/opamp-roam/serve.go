@@ -115,7 +115,7 @@ func newApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*app, er
 	if a.opamp, err = opamp.New(cfg.Path, a.store, a.tokens, log); err != nil {
 		return nil, err
 	}
-	a.follower = follow.New(cfg, src, log, func(revision string, configs map[string]*render.Config) {
+	a.follower = follow.New(cfg, src, versionText(), log, func(revision string, configs map[string]*render.Config) {
 		a.store.Publish(revision, configs)
 		a.opamp.Push()
 	})

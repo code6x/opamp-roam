@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 const (
 	stringTag = "!!str"
 	mapTag    = "!!map"
+	nullTag   = "!!null"
 	binaryTag = "!!binary"
 )
 
@@ -92,6 +94,9 @@ func checkYAML(node *yaml.Node, depth, path int) error {
 func checkKeys(node *yaml.Node, path int) error {
 	seen := map[keyID]bool{}
 	for key := range pairs(node) {
+		if key.Kind != yaml.ScalarNode {
+			return fmt.Errorf("line %d: an alias, a list or an object cannot be a key", key.Line)
+		}
 		if path+utf8.RuneCountInString(key.Value) > maxPath {
 			return fmt.Errorf("line %d: %w", key.Line, errPath)
 		}
@@ -108,12 +113,6 @@ func checkKeys(node *yaml.Node, path int) error {
 type keyID struct{ kind, value string }
 
 func idOf(key *yaml.Node) keyID {
-	if key.Kind == yaml.AliasNode {
-		key = key.Alias
-	}
-	if key.Kind != yaml.ScalarNode {
-		return keyID{"node", yamlText(key)}
-	}
 	tag := key.ShortTag()
 	if tag == stringTag {
 		return keyID{tag, key.Value}
@@ -124,7 +123,7 @@ func idOf(key *yaml.Node) keyID {
 	}
 	switch v := value.(type) {
 	case nil:
-		return keyID{"!!null", ""}
+		return keyID{nullTag, ""}
 	case bool:
 		return keyID{"!!bool", strconv.FormatBool(v)}
 	case int, int64, uint64:
@@ -166,8 +165,7 @@ func checkPlain(node *yaml.Node) error {
 			if key.Value == "<<" {
 				return fmt.Errorf("line %d: the merge key << is not allowed here", key.Line)
 			}
-			// An alias as a key is found below, with its own text.
-			if key.Kind != yaml.AliasNode && (key.Kind != yaml.ScalarNode || key.ShortTag() != stringTag) {
+			if key.ShortTag() != stringTag {
 				return keyNotText(key)
 			}
 		}
@@ -232,76 +230,62 @@ func checkLineBreaks(data []byte) error {
 	return nil
 }
 
-// mergeYAML lays over on base as a new tree. Comments are left out: the encoder can put them in a
-// wrong place.
+// mergeYAML lays over on base, and changes base.
 func mergeYAML(base, over *yaml.Node) *yaml.Node {
 	if base.Kind != yaml.MappingNode || over.Kind != yaml.MappingNode {
-		return bare(over)
+		return over
 	}
-	merged := bare(base)
 	if len(base.Content) == 0 {
-		merged.Style = over.Style // else a base of `{}` puts all on one line
+		base.Style = over.Style // else a base of `{}` puts all on one line
 	}
 	if over.ShortTag() != mapTag {
-		merged.Tag = over.Tag
+		base.Tag = over.Tag
 	}
 	position := map[string]int{}
-	for i := 0; i < len(merged.Content); i += 2 {
-		position[merged.Content[i].Value] = i + 1
+	for i := 0; i < len(base.Content); i += 2 {
+		position[base.Content[i].Value] = i + 1
 	}
 	for key, value := range pairs(over) {
 		if i, ok := position[key.Value]; ok {
-			merged.Content[i] = mergeYAML(merged.Content[i], value)
+			base.Content[i] = mergeYAML(base.Content[i], value)
 		} else {
-			merged.Content = append(merged.Content, bare(key), bare(value))
+			base.Content = append(base.Content, key, value)
 		}
 	}
-	return merged
+	return base
 }
 
-func bare(node *yaml.Node) *yaml.Node {
-	clean := &yaml.Node{Kind: node.Kind, Style: node.Style, Tag: node.Tag, Value: node.Value}
-	for _, child := range node.Content {
-		clean.Content = append(clean.Content, bare(child))
+// tidy takes out what the encoder writes in a wrong way: comments can go to a wrong place, and an empty
+// value can get lost.
+func tidy(node *yaml.Node) {
+	node.HeadComment, node.LineComment, node.FootComment = "", "", ""
+	if node.ShortTag() == nullTag && node.Value == "" {
+		node.Value, node.Style = "null", 0
 	}
-	return clean
-}
-
-// textSize is the least number of bytes that a tree needs as a text: each node has a value and a
-// character that ends it.
-func textSize(node *yaml.Node) int {
-	size := len(node.Value) + 1
 	for _, child := range node.Content {
-		size += textSize(child)
+		tidy(child)
 	}
-	return size
 }
 
-// writeYAML writes a merged tree, and reads it again to be sure that nothing changed on the way.
 func writeYAML(root *yaml.Node) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
-	if err := errors.Join(enc.Encode(root), enc.Close()); err != nil {
-		return nil, err
+	err := errors.Join(enc.Encode(root), enc.Close())
+	return buf.Bytes(), err
+}
+
+func countYAML(node *yaml.Node) int {
+	count := 1
+	for _, child := range node.Content {
+		count += countYAML(child)
 	}
-	again, err := parseYAML(buf.Bytes())
-	if err != nil || !sameYAML(root, again) {
-		return nil, errors.New("the merged YAML cannot be written without a change of a value")
-	}
-	return buf.Bytes(), nil
+	return count
 }
 
 func sameYAML(a, b *yaml.Node) bool {
-	if a.Kind != b.Kind || a.ShortTag() != b.ShortTag() || a.Value != b.Value || len(a.Content) != len(b.Content) {
-		return false
-	}
-	for i := range a.Content {
-		if !sameYAML(a.Content[i], b.Content[i]) {
-			return false
-		}
-	}
-	return true
+	return a.Kind == b.Kind && a.ShortTag() == b.ShortTag() && a.Value == b.Value &&
+		slices.EqualFunc(a.Content, b.Content, sameYAML)
 }
 
 // yamlText writes a value on one line for a person. An alias is not followed: that could grow without
@@ -346,7 +330,7 @@ func writeText(b *strings.Builder, node *yaml.Node) {
 		switch {
 		case explicit || tag == stringTag:
 			b.WriteString(strconv.Quote(node.Value))
-		case tag == "!!null":
+		case tag == nullTag:
 			b.WriteString("null")
 		default: // a number, a truth value or a date
 			b.WriteString(printable(node.Value))

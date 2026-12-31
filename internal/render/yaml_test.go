@@ -5,22 +5,17 @@ import (
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/code6x/opamp-roam/internal/config"
 )
 
 func mergeText(t *testing.T, layers ...string) (string, error) {
 	t.Helper()
-	root, err := parseYAML([]byte(layers[0]))
-	if err != nil {
-		t.Fatal(err)
+	var raw [][]byte
+	for _, layer := range layers {
+		raw = append(raw, []byte(layer))
 	}
-	for _, layer := range layers[1:] {
-		over, err := parseYAML([]byte(layer))
-		if err != nil {
-			t.Fatal(err)
-		}
-		root = mergeYAML(root, over)
-	}
-	out, err := writeYAML(root)
+	out, err := renderFile(yamlFile(config.Allow{All: true}), raw)
 	return string(out), err
 }
 
@@ -29,7 +24,8 @@ func TestMergeYAML(t *testing.T) {
 		{"every depth", "a:\n  b: 1\n  c: {d: 1}\ne: 1\n", "a:\n  c:\n    d: 2\n", "a:\n  b: 1\n  c: {d: 2}\ne: 1\n"},
 		{"a new key goes last", "b: 1\n", "a: 2\n", "b: 1\na: 2\n"},
 		{"a list is replaced", "a: [1, 2]\n", "a: [3]\n", "a: [3]\n"},
-		{"null is a value", "a: {b: 1}\n", "a:\n", "a:\n"},
+		{"null is a value", "a: {b: 1}\n", "a: null\n", "a: null\n"},
+		{"an empty value is null", "a:\nb: {c: , d: {}, e}\nf:\n  - \n  - !!null ''\n", "g:\n", "a: null\nb: {c: null, d: {}, e: null}\nf:\n  - null\n  - null\ng: null\n"},
 		{"tilde stays", "a: {b: 1}\n", "a: ~\n", "a: ~\n"},
 		{"empty object changes nothing", "a:\n  b: 1\n", "a: {}\n", "a:\n  b: 1\n"},
 		{"over an empty object", "{}\n", "a:\n  b: 1\n", "a:\n  b: 1\n"},
@@ -47,22 +43,14 @@ func TestMergeYAML(t *testing.T) {
 	}
 }
 
-func TestMergeYAMLKeepsItsInput(t *testing.T) {
-	base, _ := parseYAML([]byte("a:\n  b: 1\n"))
-	over, _ := parseYAML([]byte("a:\n  c: 2\n"))
-	mergeYAML(base, over)
-	mergeYAML(base, over)
-	if out, _ := writeYAML(base); string(out) != "a:\n  b: 1\n" {
-		t.Errorf("the merge changed its input: %q", out)
-	}
-}
-
 func TestYAMLRefuses(t *testing.T) {
 	for _, tt := range []struct{ name, in, want string }{
 		{"empty", "", "empty"},
 		{"same key", "a: 1\nb: 1\na: 2\n", `"a" is there twice`},
 		{"same key deep", "x:\n  - y: {a: 1, 'a': 2}\n", `"a" is there twice`},
-		{"same key, alias", "&x a: 1\n*x : 2\n", `"x" is there twice`},
+		{"alias as a key", "&x a: 1\n*x : 2\n", "line 2: an alias, a list"},
+		{"list as a key", "a:\n  ? [a]\n  : 1\n", "cannot be a key"},
+		{"object as a key", "- {{a: 1}: 1}\n", "cannot be a key"},
 		{"same key, number", "1: a\n0x1: b\n", `"0x1" is there twice`},
 		{"same key, number with _", "1000: a\n1_000: b\n", "twice"},
 		{"same key, float", "1: a\n1.0: b\n", "twice"},
@@ -73,7 +61,6 @@ func TestYAMLRefuses(t *testing.T) {
 		{"same key, date", "2001-01-01: a\n2001-01-01T00:00:00Z: b\n", "twice"},
 		{"same key, base64", "a: 1\n!!binary YQ==: 2\n", "twice"},
 		{"same key, tag", "5: 1\n!!int '5': 2\n", "twice"},
-		{"same key, list", "? [a]\n: 1\n? ['a']\n: 2\n", "twice"},
 		{"directive", "%YAML 1.1\n---\na: 1\n", "starts with %"},
 		{"directive after a byte order mark", "\ufeff%YAML 1.1\n---\na: 1\n", "starts with %"},
 		{"directive on the second line", "# x\r%TAG !e! tag:example.com,2000:\n---\na: 1\n", "starts with %"},
@@ -118,11 +105,8 @@ func TestCheckPlain(t *testing.T) {
 		"true: a\n":                        false,
 		"~: a\n":                           false,
 		"2001-01-01: a\n":                  false,
-		"? [a, b]\n: c\n":                  false,
-		"? {a: b}\n: c\n":                  false,
 		"a: [{1: x}]\n":                    false,
 		"!custom a: 1\n":                   false,
-		"a: &x k\n? *x\n: hidden\n":        false,
 		"!!binary YQ==: under another key": false,
 	} {
 		root, err := parseYAML([]byte(in))

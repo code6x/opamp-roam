@@ -84,6 +84,18 @@ func TestHealthOfAnIncompleteState(t *testing.T) {
 	}
 }
 
+// The reason is kept while another config is wanted, but it is not about that one.
+func TestReasonOfARefusedConfig(t *testing.T) {
+	agent := agents.Agent{Name: "phone-a", State: agents.Refused, Reason: "no"}
+	if a := NewAgent(&agent, "android", now); a.Reason != "no" {
+		t.Errorf("refused: %+v", a)
+	}
+	agent.State = agents.Waiting
+	if a := NewAgent(&agent, "android", now); a.Reason != "" {
+		t.Errorf("waiting: %+v", a)
+	}
+}
+
 func TestTable(t *testing.T) {
 	var b strings.Builder
 	if err := Table(&b, view(), now); err != nil {

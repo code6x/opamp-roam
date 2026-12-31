@@ -14,12 +14,14 @@ const (
 	maxPause   = time.Hour
 	// askAgain keeps an agent that counts wrong from sending its full state all the time.
 	askAgain = time.Minute
-	// holdOffer is how long an offer waits for the full state, which may say that it is not needed.
-	holdOffer = 10 * time.Second
+	// holdOffer is how long an offer waits for the full state, which may say that it is not needed. With
+	// the second between two looks it is 10 seconds at most.
+	holdOffer = 9 * time.Second
+	// maxMissing is how long the last known health counts while messages are missing. A failed poll is
+	// normal for a roaming device: the next one brings the full state.
+	maxMissing = time.Minute
 	// repeatAfter is when an offer without an answer is sent again on the same connection. It grows too.
 	repeatAfter = time.Minute
-	// retryAfter is the least time between two offers of a config that the agent refused.
-	retryAfter = time.Hour
 	// maxZeros is how many times the sequence number 0 may come again and mean a lost answer. An agent
 	// that does not count has it for ever.
 	maxZeros = 10
@@ -30,8 +32,8 @@ const (
 
 // peer is what the server knows of an agent only while it runs.
 type peer struct {
-	places  int      // connections and requests that are open now
-	number  uint64   // of the last one that was let in
+	links   []*link  // the open connections, the one that was used last is at the end
+	number  uint64   // of the last request that was let in
 	newest  uint64   // of the newest one that was heard: an older one does not count any more
 	current *session // the WebSocket in use, nil for an agent that polls
 
@@ -41,11 +43,10 @@ type peer struct {
 	accepts  bool // it takes a remote config
 	reports  bool // it reports what it did with it
 
-	needFull  bool // messages are missing, until the full state comes
-	asked     bool // the full state was asked for, and did not come yet
-	askedAt   time.Time
-	askPause  time.Duration
-	holdUntil time.Time
+	missing  time.Time // since when messages are missing, zero: the state is complete
+	asked    bool      // the full state was asked for, and did not come yet
+	askedAt  time.Time
+	askPause time.Duration
 
 	sent      string // the hash of the last offer, empty when it may be sent again
 	sentAt    time.Time
@@ -57,8 +58,8 @@ type peer struct {
 func grow(pause, first time.Duration) time.Duration { return min(max(2*pause, first), maxPause) }
 
 // hear compares a message with the one before. full means that the message has the full state, so a part
-// that is not in it does not exist. asked means that it is the answer to a question.
-func (p *peer) hear(msg *protobufs.AgentToServer, now time.Time) (full, asked bool) {
+// that is not in it does not exist.
+func (p *peer) hear(msg *protobufs.AgentToServer, now time.Time) (full bool) {
 	known := string(msg.InstanceUid) == p.instance
 	again := known && msg.SequenceNum == p.sequence
 	gap := known && !again && msg.SequenceNum != p.sequence+1
@@ -68,8 +69,8 @@ func (p *peer) hear(msg *protobufs.AgentToServer, now time.Time) (full, asked bo
 	if again && msg.SequenceNum == 0 {
 		p.zeros++
 	}
-	if (!known || gap) && !p.needFull {
-		p.needFull, p.holdUntil = true, now.Add(holdOffer)
+	if (!known || gap) && p.missing.IsZero() {
+		p.missing = now
 	}
 	// The same number means that our answer got lost.
 	if !known || again && (msg.SequenceNum != 0 || p.zeros <= maxZeros) {
@@ -80,11 +81,11 @@ func (p *peer) hear(msg *protobufs.AgentToServer, now time.Time) (full, asked bo
 
 	// The description is in the full state only, or when it changed.
 	if msg.AgentDescription == nil {
-		return false, false
+		return false
 	}
-	full, asked = p.needFull || p.asked, p.asked
-	p.needFull, p.asked, p.askPause = false, false, askAgain
-	return full, asked
+	full = !p.missing.IsZero() || p.asked
+	p.missing, p.asked, p.askPause = time.Time{}, false, askAgain
+	return full
 }
 
 // lost is for an answer that the agent did not get, or may not have got.
@@ -99,39 +100,29 @@ func (p *peer) lost() {
 func (p *peer) ask(agent *agents.Agent, now time.Time) bool {
 	// The last report is about the wanted config, but then the agent got another one.
 	unsure := p.reports && agent.Unsure && agent.Reported == agent.Wanted.Hash
-	if !p.needFull && !unsure || now.Sub(p.askedAt) < p.askPause {
+	if p.missing.IsZero() && !unsure || now.Sub(p.askedAt) < p.askPause {
 		return false
 	}
 	p.asked, p.askedAt, p.askPause = true, now, grow(p.askPause, firstPause)
 	return true
 }
 
-// due tells if the wanted config must be offered now, or how long to wait and look again.
-func (p *peer) due(agent *agents.Agent, now time.Time) (offer bool, wait time.Duration) {
+// due tells if the wanted config must be offered now.
+func (p *peer) due(agent *agents.Agent, now time.Time) bool {
 	wanted := agent.Wanted.Hash
-	from := time.Time{}
 	switch {
-	case !p.accepts:
-		return false, 0
+	case !p.accepts, now.Sub(p.missing) < holdOffer:
+		return false
 	case agent.State == agents.Refused:
-		if !agent.Retry && !agent.Unsure { // unsure: it did not answer to the last try
-			return false, 0
-		}
-		from = agent.OfferedAt.Add(retryAfter)
+		return agent.Retry(now)
 	case agent.Reported == wanted && !agent.Unsure:
-		return false, 0
+		return false
 	case p.sent == wanted:
-		return p.reports && now.Sub(p.sentAt) >= p.sentPause, 0
+		return p.reports && now.Sub(p.sentAt) >= p.sentPause
 	case p.left == wanted:
-		from = p.sentAt.Add(p.leftPause)
+		return now.Sub(p.sentAt) >= p.leftPause
 	}
-	if p.needFull && from.Before(p.holdUntil) {
-		from = p.holdUntil
-	}
-	if now.Before(from) {
-		return false, from.Sub(now)
-	}
-	return true, 0
+	return true
 }
 
 // offered keeps that the config was sent now.

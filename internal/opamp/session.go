@@ -13,7 +13,7 @@ const sendTimeout = 2 * time.Minute
 
 // session is one WebSocket. Only its writer sends, so an older config can never go out after a newer one.
 type session struct {
-	place   *place
+	place   place
 	conn    types.Connection
 	ready   bool                          // the first message came; guarded by Server.mu
 	replies chan *protobufs.ServerToAgent // answers without the news
@@ -22,7 +22,7 @@ type session struct {
 	stopped chan struct{}                 // the writer is gone
 }
 
-func newSession(place *place, conn types.Connection) *session {
+func newSession(place place, conn types.Connection) *session {
 	return &session{
 		place:   place,
 		conn:    conn,
@@ -50,11 +50,11 @@ func (ss *session) reply(msg *protobufs.ServerToAgent) {
 }
 
 // write sends until the connection is gone. The news, which is the offer for example, are put in just
-// before a message is sent. They can come later too: then wait is not 0.
-func (ss *session) write(news func(*protobufs.ServerToAgent) (wait time.Duration)) {
+// before a message is sent. It looks for news every second too: some of them only need time.
+func (ss *session) write(news func(*protobufs.ServerToAgent)) {
 	defer close(ss.stopped)
-	later := time.NewTimer(0)
-	later.Stop()
+	second := time.NewTicker(time.Second)
+	defer second.Stop()
 	for {
 		msg, answer := &protobufs.ServerToAgent{}, false
 		select {
@@ -63,13 +63,10 @@ func (ss *session) write(news func(*protobufs.ServerToAgent) (wait time.Duration
 		case msg = <-ss.replies:
 			answer = true
 		case <-ss.wake:
-		case <-later.C:
+		case <-second.C:
 		}
 		if msg.ErrorResponse == nil {
-			later.Stop()
-			if wait := news(msg); wait > 0 {
-				later.Reset(wait)
-			}
+			news(msg)
 		}
 		if !answer && msg.Flags == 0 && msg.RemoteConfig == nil {
 			continue

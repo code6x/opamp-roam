@@ -286,20 +286,6 @@ func TestTextsOfAnAgentStayHere(t *testing.T) {
 	})
 }
 
-// A message that is missing does not take a success back.
-func TestIncompleteStateIsNoNews(t *testing.T) {
-	inBubble(t, func(f *fixture) {
-		f.publish("a")
-		f.report("a", agents.ResultApplied, "")
-		f.wantWrites("phone-a aaaa", "1 success")
-		f.store.Update("phone-a", func(a *agents.Agent) { a.Incomplete = true })
-		f.wantWrites("phone-a aaaa", "1 success")
-		no := false
-		f.store.Update("phone-a", func(a *agents.Agent) { a.Incomplete = false; a.SetHealth(&no, "") })
-		f.wantWrites("phone-a aaaa", "1 success", "1 in_progress")
-	})
-}
-
 func TestRestartPostsNothingTwice(t *testing.T) {
 	inBubble(t, func(f *fixture) {
 		f.publish("a")

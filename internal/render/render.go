@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -17,8 +18,16 @@ import (
 // MaxMessage is the limit for one OpAMP message.
 const MaxMessage = 1 << 20
 
-// maxConfig leaves space in the message for all that is not config.
-const maxConfig = MaxMessage - 4096
+const (
+	// maxConfig leaves space in the message for all that is not config.
+	maxConfig = MaxMessage - 4096
+	// maxLayers is for all layers of one merged file together. A parsed file needs much more memory than
+	// its text (YAML: about 170 times).
+	maxLayers = 256 << 10
+	// maxNodes is for the merged file. The YAML library needs up to 1 KB for each key and value while it
+	// writes them. A Collector config of 256 KiB would have about 30000.
+	maxNodes = 50000
+)
 
 // File is one entry of the OpAMP config map.
 type File struct {
@@ -53,8 +62,7 @@ func Render(cfg *config.Config, files map[string][]byte) (map[string]*Config, er
 	return configs, nil
 }
 
-// checkLayers checks each file alone: its place, its syntax and what it sets. A parsed file needs much
-// more memory than its text (YAML: about 170 times), so it is not kept.
+// checkLayers checks each file alone: its place, its syntax and what it sets. Parsed files are not kept.
 func checkLayers(cfg *config.Config, files map[string][]byte) error {
 	place := newLayout(cfg)
 	var errs problems
@@ -115,6 +123,13 @@ func renderFile(file config.File, layers [][]byte) ([]byte, error) {
 	if len(layers) == 1 && file.Format() != config.JSON {
 		return layers[0], nil // byte for byte
 	}
+	size := 0
+	for _, raw := range layers {
+		size += len(raw)
+	}
+	if size > maxLayers {
+		return nil, fmt.Errorf("all layers together are over the limit of %d bytes", maxLayers)
+	}
 	var doc *document
 	for _, raw := range layers {
 		layer, err := parse(file.Format(), raw)
@@ -125,22 +140,27 @@ func renderFile(file config.File, layers [][]byte) ([]byte, error) {
 			if err := checkPlain(layer.yaml); err != nil {
 				return nil, fmt.Errorf("more than one layer has this file: %w", err)
 			}
+			tidy(layer.yaml)
 		}
 		if doc == nil {
 			doc = layer
 		} else {
-			doc = doc.merge(layer)
+			doc.merge(layer)
 		}
-		if doc.yaml != nil && textSize(doc.yaml) > maxConfig { // before it is written and read again
-			return nil, fmt.Errorf("the merged file is over the limit of %d bytes", maxConfig)
-		}
+	}
+	if doc.yaml != nil && countYAML(doc.yaml) > maxNodes {
+		return nil, fmt.Errorf("the merged file has more than %d keys and values", maxNodes)
 	}
 	body, err := doc.write()
 	if err != nil {
 		return nil, err
 	}
 	// The agent gets this text, so this text is checked, not what it was made from.
-	return body, checkLayer(file, body)
+	again, err := parse(file.Format(), body)
+	if err != nil || doc.yaml != nil && !sameYAML(doc.yaml, again.yaml) {
+		return nil, errors.New("the merged file cannot be written without a change of a value")
+	}
+	return body, again.checkAllowed(file.Allow)
 }
 
 func fingerprint(files []File) string {

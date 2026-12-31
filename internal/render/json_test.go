@@ -77,9 +77,6 @@ func TestMergeJSON(t *testing.T) {
 			if err != nil || string(got) != tt.want {
 				t.Errorf("got %s, error %v, want %s", got, err, tt.want)
 			}
-			if before, _ := writeJSON(base); string(before) != tt.base {
-				t.Errorf("the merge changed its input: %s", before)
-			}
 		})
 	}
 }

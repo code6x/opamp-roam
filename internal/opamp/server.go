@@ -22,26 +22,21 @@ import (
 )
 
 const (
-	// maxConnections is for one agent: a new connection may come before the old one is closed.
-	maxConnections = 4
-	// moreConnections is for all that have no login yet.
-	moreConnections = 100
-	pingEvery       = 45 * time.Second
-	pongTimeout     = 2 * time.Minute
-	logEvery        = time.Minute
+	pingEvery   = 45 * time.Second
+	pongTimeout = 2 * time.Minute
+	logEvery    = time.Minute
 )
 
 // Server is the OpAMP server. When it holds mu it does not wait for the network.
 type Server struct {
-	store       *agents.Store
-	tokens      *Tokens
-	log         *slog.Logger
-	lib         server.OpAMPServer
-	handler     server.HTTPHandlerFunc
-	http        *http.Server
-	refuseAfter time.Duration
-	maxOpen     int // connections of all agents together
-	now         func() time.Time
+	path    string
+	store   *agents.Store
+	tokens  *Tokens
+	log     *slog.Logger
+	lib     server.OpAMPServer
+	handler server.HTTPHandlerFunc
+	http    *http.Server
+	now     func() time.Time
 
 	Offers      atomic.Int64
 	WrongLogins atomic.Int64
@@ -51,15 +46,14 @@ type Server struct {
 	loggedAt time.Time // the last line about a wrong login
 }
 
-type placeKey struct{}
+type (
+	linkKey  struct{}
+	placeKey struct{}
+)
 
 // New makes a server that is not listening yet.
 func New(path string, store *agents.Store, tokens *Tokens, log *slog.Logger) (*Server, error) {
-	s := &Server{
-		store: store, tokens: tokens, log: log,
-		refuseAfter: time.Second, maxOpen: maxConnections*len(store.List()) + moreConnections,
-		now: time.Now, peers: map[string]*peer{},
-	}
+	s := &Server{path: path, store: store, tokens: tokens, log: log, now: time.Now, peers: map[string]*peer{}}
 	s.lib = server.New(libLogger{log})
 	handler, connContext, err := s.lib.Attach(server.Settings{
 		Callbacks:             types.Callbacks{OnConnecting: s.connecting},
@@ -72,33 +66,33 @@ func New(path string, store *agents.Store, tokens *Tokens, log *slog.Logger) (*S
 		return nil, err
 	}
 	s.handler = handler
-	mux := http.NewServeMux()
-	mux.HandleFunc(path, s.serve)
-	if path != "/" {
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			hangUp(w, time.Second)
-			http.NotFound(w, r)
-		})
-	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true) // a WebSocket needs HTTP/1.1
 	s.http = &http.Server{
-		Handler:           mux,
-		ConnContext:       connContext,
-		Protocols:         protocols,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       sendTimeout,
-		WriteTimeout:      sendTimeout + 30*time.Second,
-		IdleTimeout:       2 * time.Minute,
-		MaxHeaderBytes:    16 << 10,
-		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+		Handler: http.HandlerFunc(s.serve),
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			ctx = connContext(ctx, conn)
+			if secure, ok := conn.(*tls.Conn); ok {
+				conn = secure.NetConn()
+			}
+			return context.WithValue(ctx, linkKey{}, conn)
+		},
+		// Else the library answers `OPTIONS *` itself, and keeps the connection.
+		DisableGeneralOptionsHandler: true,
+		Protocols:                    protocols,
+		ReadHeaderTimeout:            10 * time.Second,
+		ReadTimeout:                  sendTimeout,
+		WriteTimeout:                 sendTimeout + 30*time.Second,
+		IdleTimeout:                  2 * time.Minute,
+		MaxHeaderBytes:               16 << 10,
+		ErrorLog:                     slog.NewLogLogger(log.Handler(), slog.LevelDebug),
 	}
 	return s, nil
 }
 
 // Serve answers until Stop. A nil certificate means that a proxy does TLS.
 func (s *Server) Serve(listener net.Listener, certificate *tls.Certificate) error {
-	listener = newLimitListener(listener, s.maxOpen)
+	listener = &linkListener{Listener: listener, server: s, room: make(chan struct{}, maxOpen)}
 	var err error
 	if certificate == nil {
 		err = s.http.Serve(listener)
@@ -117,56 +111,29 @@ func (s *Server) Stop(ctx context.Context) error {
 	return errors.Join(s.http.Shutdown(ctx), s.lib.Stop(ctx))
 }
 
-// serve checks the login before the OpAMP library sees the request.
+// serve checks the login before the OpAMP library sees the request. Without a right login the connection
+// is closed at once, so that it does not take the place of an agent.
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	name, ok := s.tokens.Login(r)
-	if !ok {
-		s.refuse(w, r)
+	if r.URL.Path == s.path && ok {
+		place := s.enter(name, r.Context().Value(linkKey{}).(*link))
+		s.handler(w, r.WithContext(context.WithValue(r.Context(), placeKey{}, place)))
 		return
 	}
-	place := s.enter(name)
-	if place == nil {
-		w.Header().Set("Retry-After", "30")
-		http.Error(w, "too many connections of this agent", http.StatusServiceUnavailable)
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now()) // the rest of the request does not count
+	if r.URL.Path != s.path {
+		http.NotFound(w, r)
 		return
 	}
-	r = r.WithContext(context.WithValue(r.Context(), placeKey{}, place))
-	if isPoll(r) {
-		defer place.back()
-		s.handler(w, r)
-		return
-	}
-	up := &upgrade{ResponseWriter: w, place: place}
-	defer func() {
-		if !up.done {
-			place.back()
-		}
-	}()
-	s.handler(up, r)
+	s.WrongLogins.Add(1)
+	s.logWrongLogin(r)
+	w.Header().Set("WWW-Authenticate", `Basic realm="opamp-roam"`)
+	http.Error(w, "wrong login", http.StatusUnauthorized)
 }
 
 // isPoll tells a plain HTTP request from a WebSocket as the library does.
 func isPoll(r *http.Request) bool { return r.Header.Get("Content-Type") == "application/x-protobuf" }
-
-// hangUp ends the connection after the answer, and does not wait longer for the rest of the request.
-func hangUp(w http.ResponseWriter, wait time.Duration) {
-	w.Header().Set("Connection", "close")
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(wait))
-}
-
-// refuse answers late, to make guessing slow. Only this request waits: behind a proxy all agents
-// have one address.
-func (s *Server) refuse(w http.ResponseWriter, r *http.Request) {
-	s.WrongLogins.Add(1)
-	s.logWrongLogin(r)
-	hangUp(w, s.refuseAfter)
-	select {
-	case <-time.After(s.refuseAfter):
-	case <-r.Context().Done():
-	}
-	w.Header().Set("WWW-Authenticate", `Basic realm="opamp-roam"`)
-	http.Error(w, "wrong login", http.StatusUnauthorized)
-}
 
 func (s *Server) logWrongLogin(r *http.Request) {
 	s.mu.Lock()
@@ -199,7 +166,7 @@ func (s *Server) peer(name string) *peer {
 
 // connecting makes the callbacks of one connection or one HTTP request.
 func (s *Server) connecting(r *http.Request) types.ConnectionResponse {
-	place := r.Context().Value(placeKey{}).(*place)
+	place := r.Context().Value(placeKey{}).(place)
 	if isPoll(r) {
 		return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
 			OnMessage: func(_ context.Context, _ types.Connection, msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
@@ -239,13 +206,12 @@ func (s *Server) connected(ss *session) {
 		_ = old.conn.Disconnect()
 	}
 	s.log.Debug("connected", "agent", name)
-	go ss.write(func(msg *protobufs.ServerToAgent) time.Duration {
+	go ss.write(func(msg *protobufs.ServerToAgent) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if p.current != ss || !ss.ready {
-			return 0
+		if p.current == ss && ss.ready {
+			s.news(name, msg)
 		}
-		return s.news(name, msg)
 	})
 }
 
@@ -275,7 +241,7 @@ func (s *Server) hear(ss *session, msg *protobufs.AgentToServer) *protobufs.Serv
 }
 
 // poll answers one HTTP request.
-func (s *Server) poll(place *place, msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+func (s *Server) poll(place place, msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
 	s.mu.Lock()
 	p := s.peer(place.name)
 	goodbye := msg.AgentDisconnect != nil
@@ -319,13 +285,12 @@ func (s *Server) receive(name string, msg *protobufs.AgentToServer, polls bool) 
 	}
 	p := s.peer(name)
 	now := s.now()
-	full, asked := p.hear(msg, now)
+	full := p.hear(msg, now)
 	s.store.Update(name, func(a *agents.Agent) {
 		before, sure := a.Reported, !a.Unsure
 		a.LastContact = now
 		a.Polls = polls && msg.AgentDisconnect == nil
-		a.Incomplete = p.needFull
-		apply(a, msg, full, asked)
+		apply(a, msg, full)
 		if sure && before != "" && before == p.sent && a.Reported != before {
 			p.leaves(before)
 		}
@@ -342,15 +307,15 @@ func (s *Server) receive(name string, msg *protobufs.AgentToServer, polls bool) 
 	return answer
 }
 
-// news puts in what the agent must hear now: the question for its full state, and its config. It
-// returns how long to wait and look again; 0 is for a change only. The caller has mu.
-func (s *Server) news(name string, msg *protobufs.ServerToAgent) (wait time.Duration) {
+// news puts in what the agent must hear now: the question for its full state, and its config. The caller
+// has mu.
+func (s *Server) news(name string, msg *protobufs.ServerToAgent) {
 	p := s.peer(name)
 	now := s.now()
+	s.store.Update(name, func(a *agents.Agent) {
+		a.Incomplete = !p.missing.IsZero() && now.Sub(p.missing) >= maxMissing
+	})
 	agent, config := s.store.Get(name)
-	if config == nil {
-		config = &render.Config{}
-	}
 	if len(msg.InstanceUid) == 0 {
 		msg.InstanceUid = []byte(p.instance)
 	}
@@ -358,17 +323,12 @@ func (s *Server) news(name string, msg *protobufs.ServerToAgent) (wait time.Dura
 	if p.ask(&agent, now) {
 		msg.Flags = uint64(protobufs.ServerToAgentFlags_ServerToAgentFlags_ReportFullState)
 	}
-	if config.Hash == "" {
-		return 0
-	}
-	offer, wait := p.due(&agent, now)
-	if offer {
+	if config != nil && p.due(&agent, now) {
 		p.offered(config.Hash, now)
 		s.store.Update(name, func(a *agents.Agent) { a.SetOffered(now) })
 		s.Offers.Add(1)
 		msg.RemoteConfig = remoteConfig(config)
 	}
-	return wait
 }
 
 // Push looks at each connected agent again, after a new revision.

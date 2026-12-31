@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/code6x/opamp-roam/internal/config"
@@ -330,22 +331,57 @@ func TestTooBigForOneMessage(t *testing.T) {
 }
 
 // A tree needs much memory, so a merge stops when the result is too big.
-func TestTooBigMerge(t *testing.T) {
-	cfg := server(yamlFile(config.Allow{All: true}))
-	agent := config.Agent{Profile: "p"}
-	files := map[string][]byte{}
-	for i := range 5 {
-		group := fmt.Sprintf("x%d", i)
-		agent.Groups = append(agent.Groups, group)
-		files["p/groups/"+group+"/c.yaml"] = []byte(group + ": " + strings.Repeat("x", 230_000) + "\n")
+// The memory for a merge follows from the size of all its layers together.
+func TestLimitForAllLayers(t *testing.T) {
+	render := func(file config.File, base, agent int) error {
+		text := func(key string, size int) []byte {
+			return []byte(`{"` + key + `": "` + strings.Repeat("x", size-9) + `"}`)
+		}
+		_, err := Render(server(file), map[string][]byte{"p/base/" + file.File: text("a", base), "p/agents/a/" + file.File: text("b", agent)})
+		return err
 	}
-	cfg.Agents["a"] = agent
-	if _, err := Render(cfg, files); err == nil || !strings.Contains(err.Error(), "the merged file is over the limit") {
-		t.Errorf("error %.300v", err)
+	all := config.Allow{All: true}
+	single := yamlFile(all)
+	single.Merge = false
+	for name, file := range map[string]config.File{"json": jsonFile(all), "yaml": yamlFile(all)} {
+		if err := render(file, 200<<10, 56<<10); err != nil {
+			t.Errorf("%s, at the limit: %.300v", name, err)
+		}
+		if err := render(file, 200<<10, 56<<10+1); err == nil || !strings.Contains(err.Error(), "all layers together are over the limit") {
+			t.Errorf("%s: error %.300v", name, err)
+		}
 	}
-	delete(files, "p/groups/x0/c.yaml")
-	if _, err := Render(cfg, files); err != nil {
-		t.Errorf("under the limit: %.300v", err)
+	if err := render(single, 256<<10, 256<<10); err != nil {
+		t.Errorf("without a merge: %.300v", err)
+	}
+}
+
+// Very many small values need much more memory than one long text.
+func TestLimitForAllValues(t *testing.T) {
+	merged := func(count int) error {
+		list := "a: [" + strings.Repeat("x,", count-6) + "]\n" // the object, two keys, the list and b are nodes too
+		_, err := Render(server(yamlFile(config.Allow{All: true})), map[string][]byte{"p/base/c.yaml": []byte(list), "p/agents/a/c.yaml": []byte("b: 1\n")})
+		return err
+	}
+	if err := merged(maxNodes); err != nil {
+		t.Errorf("at the limit: %v", err)
+	}
+	if err := merged(maxNodes + 2); err == nil || !strings.Contains(err.Error(), "more than 50000 keys and values") {
+		t.Errorf("error %v", err)
+	}
+}
+
+// An alias as a key is only a few characters, and can stand for a long text each time.
+func TestKeysThatNeedALongTime(t *testing.T) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "a: &x [%s]\nb:\n", strings.Repeat("a,", 60_000))
+	for b.Len() < 250_000 {
+		b.WriteString("- {? [*x, a] : 1, ? [*x, b] : 2, *x : 1}\n")
+	}
+	start := time.Now()
+	_, err := Render(server(yamlFile(config.Allow{All: true})), map[string][]byte{"p/base/c.yaml": []byte(b.String())})
+	if err == nil || !strings.Contains(err.Error(), "cannot be a key") || time.Since(start) > 5*time.Second {
+		t.Errorf("after %v: error %.300v", time.Since(start), err)
 	}
 }
 

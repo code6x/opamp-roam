@@ -139,8 +139,12 @@ func TestRefusal(t *testing.T) {
 		t.Errorf("it took it after all: %+v", got)
 	}
 	s.Publish("r2", wanted("bb"))
-	if got := report(s, "aa", ResultFailed, "late"); got.State != Waiting || got.Reason != "" {
+	if got := report(s, "aa", ResultFailed, "late"); got.State != Waiting {
 		t.Errorf("a late report about an older config: %+v", got)
+	}
+	s.Publish("r3", wanted("aa"))
+	if got := s.List()[0]; got.State != Refused || got.Reason != "late" {
+		t.Errorf("the older config is wanted again: %+v", got)
 	}
 }
 
