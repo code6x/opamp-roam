@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/code6x/opamp-roam/internal/config"
@@ -110,7 +111,8 @@ func (g *Git) download(ctx context.Context) error {
 	return err
 }
 
-// dirSize adds up the files. Git may take files away meanwhile, so errors do not count.
+// dirSize adds up the files. Git may take files away meanwhile, so errors do not count. A new file has two names for
+// a moment, as git links it to its place: each name counts for its part.
 func dirSize(dir string) int64 {
 	var size int64
 	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
@@ -118,7 +120,11 @@ func dirSize(dir string) int64 {
 			return nil //nolint:nilerr // see above
 		}
 		if info, err := entry.Info(); err == nil {
-			size += info.Size()
+			names := int64(1)
+			if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+				names = max(int64(stat.Nlink), 1) //nolint:gosec // a small number
+			}
+			size += info.Size() / names
 		}
 		return nil
 	})
