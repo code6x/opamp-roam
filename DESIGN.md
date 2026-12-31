@@ -78,7 +78,7 @@ configs/
 
 Only files that the profile names, groups that an agent is in, and agents that the server config has may be there. All
 else is an error, so a typing mistake is found and not ignored. `README.md` is allowed in each folder. Symlinks,
-submodules and files over 1 MiB are errors.
+submodules, a file over 256 KiB and more than 4 MiB in all are errors.
 
 A file that no layer has is not sent. An agent without any file gets no offer: it keeps what it has. (An empty config map
 would stop an OpenTelemetry Collector.) To take all settings away, send an empty object: `{}`.
@@ -92,7 +92,8 @@ own files. `null` is a value: it does not delete.
 - JSON is written again with sorted keys. Numbers stay as they are written.
 - YAML with one layer is sent byte for byte. With more layers it is merged as nodes, so a value keeps its style and tag;
   comments may get lost. Anchors, aliases and `<<` are errors when more than one layer has the file.
-- The same key twice in one object is an error in both. So are more than one YAML document, and a nesting over 64.
+- The same key twice in one object is an error in both; for YAML also two spellings of one key (`1` and `0x1`). So are
+  more than one YAML document, lines that start with `%`, and a nesting over 64.
 - Any other type cannot be merged (`merge: true` is an error).
 
 ## Allow list
@@ -102,6 +103,13 @@ text with `.` between the keys, or a YAML list of keys for keys with a dot. `*` 
 and all below it. A list is one value. An empty object is a value too. Letter case counts.
 
 `allow` has no default. For a type that the server cannot read it can only be `all`.
+
+So that an agent reads the same keys as the server, a file with a list in `allow` may not have:
+
+- a key with `::` or a value with `${`: an OpenTelemetry Collector splits the first, and puts a file or a variable of the
+  device in place of the second;
+- a YAML key without quotes that some YAML versions do not read as a text (`on`, `yes`, `~`, `1_000`), an alias, an
+  anchor or `<<`.
 
 The check runs on the rendered file of each agent, and on each layer file alone, so a wrong key is found also when a
 later layer hides it.
@@ -116,7 +124,12 @@ Every `poll` the server looks for a new revision. The time between two tries gro
   `ssh` and (for tests) `file` are allowed.
 - **folder**: read twice; used only when both are the same.
 
-The files of the last good revision are kept in `state_dir`. After a start they are checked again with the server config
+A revision is marked in `state_dir` before it is rendered. When the program ends in the middle, the revision is refused
+after the restart, so a commit cannot stop the server for good. The git cache is made new when it grows over 64 MiB, and
+a fetch that brings more than that is stopped.
+
+The files of the last good revision are kept in `state_dir`, with the source they came from: another `url`, `branch`,
+`dir` or `folder` does not use them. After a start they are checked again with the server config
 of now. When they do not pass, nothing is offered until a good revision comes.
 
 ## Login
@@ -130,10 +143,13 @@ after a second. It never blocks others: behind a proxy all agents come from one 
 
 - **Fingerprint** (`config_hash`): SHA-256 over the files sorted by key, each as key, type and body, each with its length.
 - **An offer goes out** when the agent accepts remote config and the hash it reported last is another one than the
-  wanted one. The same hash with `FAILED` is not offered again. A new config goes to a connected WebSocket at once, and to
+  wanted one. A hash that the agent refused stays `refused`, also when the agent goes
+  back to another one. It is offered again when the agent asks for it with a new full state, at most once an hour, and
+  when the wanted config was another one in between. A new config goes to a connected WebSocket at once, and to
   an HTTP agent with its next poll.
 - **State is per login.** The agent leaves out what did not change, so the last value of each part is kept. When a sequence number is
-  missing, or the server knows nothing of this instance, it asks for the full state once.
+  missing, or the server knows nothing of this instance, it asks for the full state, and again after a growing pause until
+  the state is complete. This holds up an offer for 10 seconds at most. Until then nobody is called healthy.
 - **A new connection of the same agent** closes the older one: a roaming device often comes back before the old
   connection is found dead.
 - **Not used:** connection settings offers, packages, commands, custom messages.
@@ -144,10 +160,12 @@ after a second. It never blocks others: behind a proxy all agents come from one 
 | State | When |
 |---|---|
 | `none` | no config for it in git |
-| `waiting` | the wanted config is not confirmed: the agent is away, or did not answer yet |
+| `waiting` | the wanted config is not confirmed: the agent is away, did not answer yet, or got another config after its last report |
 | `applied` | it reported the wanted hash as applied, but is not healthy |
 | `active` | applied, and healthy (or it does not report its health) |
 | `refused` | it reported `FAILED` for the wanted hash; its reason is kept |
+
+An agent that reports an empty hash runs nothing from this server.
 
 Kept for each agent: wanted hash and the revision that brought it, the hash and revision that it runs, state, reason,
 health text, connected or not, last contact, version of the agent. In `state_dir`, written with a rename.
@@ -161,7 +179,9 @@ health text, connected or not, last contact, version of the agent. In `state_dir
   the wanted config: `queued` while the agent is away, `in_progress` when offered or applied but not healthy, `success`
   when active, `failure` when refused. A deployment that a newer one replaced before it was applied becomes `inactive`.
   The sink compares what is posted with what is true and posts the difference: nothing is lost when GitHub is down, and
-  nothing is posted twice after a restart. One request at a time, a second between two writes, and it obeys the limits
+  nothing is posted twice after a restart. After a write with no answer it reads what GitHub has. An agent that is taken out of
+  the server config gets `inactive`. The texts are fixed ones: what an agent writes about an error can hold something
+  private, so it is only in `status` and in the log. One request at a time, a second between two writes, and it obeys the limits
   that GitHub answers. The followed repo must have no workflow that runs on deployments.
 
 ## Commands
