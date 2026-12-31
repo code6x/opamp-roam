@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 	"sync"
 	"time"
 
@@ -39,6 +40,9 @@ type Follower struct {
 	use func(revision string, configs map[string]*render.Config)
 	log *slog.Logger
 
+	render func(*config.Config, map[string][]byte) (map[string]*render.Config, error) // a test can change it
+	marks  marks
+
 	seen     string // the newest revision, good or bad
 	failures int    // of the source, one after the other
 
@@ -48,7 +52,7 @@ type Follower struct {
 
 // New makes a follower. It calls use for each good revision.
 func New(cfg *config.Config, src source.Source, log *slog.Logger, use func(string, map[string]*render.Config)) *Follower {
-	return &Follower{cfg: cfg, src: src, log: log, use: use}
+	return &Follower{cfg: cfg, src: src, log: log, use: use, render: render.Render, marks: marks{dir: cfg.StateDir}}
 }
 
 // Status returns a copy.
@@ -68,19 +72,20 @@ func (f *Follower) set(change func(s *Status)) (before Status) {
 
 // Run works until the context ends.
 func (f *Follower) Run(ctx context.Context) {
+	if err := f.marks.load(); err != nil {
+		f.log.Error("it is not known if a revision ended the server", "error", err)
+	}
 	// The saved revision may be old: an agent must not get it when a newer one is some seconds away.
-	first, cancel := context.WithTimeout(ctx, firstTry)
-	f.poll(first)
-	cancel()
+	f.poll(ctx, firstTry)
 	if f.Status().Revision == "" && ctx.Err() == nil {
-		f.useSaved()
+		f.useSaved(ctx)
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(f.delay()):
-			f.poll(ctx)
+			f.poll(ctx, 0)
 		}
 	}
 }
@@ -96,15 +101,21 @@ func (f *Follower) delay() time.Duration {
 	return delay
 }
 
-func (f *Follower) poll(ctx context.Context) {
-	snap, err := f.src.Fetch(ctx, f.seen)
+// poll looks for a new revision, for at most limit. 0 is no limit.
+func (f *Follower) poll(ctx context.Context, limit time.Duration) {
+	fetching, cancel := context.WithCancel(ctx)
+	if limit > 0 {
+		fetching, cancel = context.WithTimeout(ctx, limit)
+	}
+	defer cancel()
+	snap, err := f.src.Fetch(fetching, f.seen)
 	var bad *source.BadRevisionError
 	switch {
 	case errors.As(err, &bad):
 		f.sourceWorks()
 		f.refuse(bad.Revision, bad.Err)
 	case err != nil:
-		if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
+		if ctx.Err() != nil {
 			return // the server stops
 		}
 		f.sourceFails(err)
@@ -112,7 +123,7 @@ func (f *Follower) poll(ctx context.Context) {
 		f.sourceWorks()
 	default:
 		f.sourceWorks()
-		f.try(snap)
+		f.try(ctx, snap)
 	}
 }
 
@@ -143,14 +154,25 @@ func (f *Follower) refuse(revision string, err error) {
 }
 
 // try uses a revision when all of it is good.
-func (f *Follower) try(snap *source.Snapshot) {
-	configs, err := render.Render(f.cfg, snap.Files)
+func (f *Follower) try(ctx context.Context, snap *source.Snapshot) {
+	if f.marks.ends(snap.Revision) {
+		f.refuse(snap.Revision, errEnded)
+		return
+	}
+	f.marks.forget()
+	end, err := f.marks.begin(ctx, snap.Revision)
+	if err != nil {
+		f.sourceFails(err)
+		return
+	}
+	configs, err := f.render(f.cfg, snap.Files)
+	f.unmark(end)
 	if err != nil {
 		f.refuse(snap.Revision, err)
 		return
 	}
 	// Saved first: else a restart could give agents an older config than the one they have.
-	if err := statefile.Save(f.cfg.StateDir, savedFile, snap); err != nil {
+	if err := statefile.Save(f.cfg.StateDir, savedFile, saved{originOf(f.cfg.Source), *snap}); err != nil {
 		f.sourceFails(err)
 		return
 	}
@@ -164,10 +186,45 @@ func (f *Follower) try(snap *source.Snapshot) {
 	f.use(snap.Revision, configs)
 }
 
+var errEnded = errors.New("the server ended while it checked this revision, so it is not tried again. " +
+	"Push a new one, or remove " + triedFile + " in state_dir and start the server again")
+
+func (f *Follower) unmark(end func() error) {
+	if err := end(); err != nil {
+		f.log.Error("the mark of the revision stays: it will be refused after a restart", "error", err)
+	}
+}
+
+// saved is the file with the last good revision.
+type saved struct {
+	Source origin `json:"source"`
+	source.Snapshot
+}
+
+// origin is where a revision comes from. It has no login.
+type origin struct {
+	URL    string `json:"url,omitempty"`
+	Branch string `json:"branch,omitempty"`
+	Dir    string `json:"dir,omitempty"`
+	Folder string `json:"folder,omitempty"`
+}
+
+func originOf(cfg config.Source) origin {
+	if cfg.Git == nil {
+		return origin{Folder: cfg.Folder}
+	}
+	from := origin{Branch: cfg.Git.Branch, Dir: cfg.Git.Dir}
+	if u, err := url.Parse(cfg.Git.URL); err == nil {
+		u.User = nil
+		from.URL = u.String()
+	}
+	return from
+}
+
 // useSaved checks the last good revision with the server config of now.
-func (f *Follower) useSaved() {
-	var snap source.Snapshot
-	found, err := statefile.Load(f.cfg.StateDir, savedFile, &snap)
+func (f *Follower) useSaved(ctx context.Context) {
+	var last saved
+	found, err := statefile.Load(f.cfg.StateDir, savedFile, &last)
 	if err != nil {
 		f.log.Error("the last good revision cannot be read", "error", err)
 		return
@@ -175,13 +232,27 @@ func (f *Follower) useSaved() {
 	if !found {
 		return
 	}
-	configs, err := render.Render(f.cfg, snap.Files)
-	if err != nil {
-		f.log.Error("the last good revision does not pass the server config of now: nothing is offered until a good one comes",
-			"revision", text.Short(snap.Revision), "error", text.Cut(err.Error(), maxError))
+	revision := text.Short(last.Revision)
+	if last.Source != originOf(f.cfg.Source) {
+		f.log.Warn("the last good revision is from another source: nothing is offered until a new one comes", "revision", revision)
 		return
 	}
-	f.set(func(s *Status) { s.Revision = snap.Revision })
-	f.log.Info("the last good revision is in use", "revision", text.Short(snap.Revision))
-	f.use(snap.Revision, configs)
+	if f.marks.ends(last.Revision) {
+		f.log.Error("the last good revision is not used", "revision", revision, "error", errEnded)
+		return
+	}
+	if end, err := f.marks.begin(ctx, last.Revision); err != nil {
+		f.log.Error("the last good revision is used without a mark", "error", err) // better than no config
+	} else {
+		defer f.unmark(end)
+	}
+	configs, err := f.render(f.cfg, last.Files)
+	if err != nil {
+		f.log.Error("the last good revision does not pass the server config of now: nothing is offered until a good one comes",
+			"revision", revision, "error", text.Cut(err.Error(), maxError))
+		return
+	}
+	f.set(func(s *Status) { s.Revision = last.Revision })
+	f.log.Info("the last good revision is in use", "revision", revision)
+	f.use(last.Revision, configs)
 }

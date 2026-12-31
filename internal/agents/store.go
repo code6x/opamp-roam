@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -118,10 +119,8 @@ func (s *Store) change(name string, change func(a *Agent)) {
 
 // same leaves out the time of the last contact: that alone is not written at once.
 func same(a, b Agent) bool {
-	return a.Wanted == b.Wanted && a.Running == b.Running && a.State == b.State && a.Offered == b.Offered &&
-		a.Reported == b.Reported && a.ReportResult == b.ReportResult && a.Reason == b.Reason &&
-		a.Health == b.Health && a.Version == b.Version && a.Polls == b.Polls && a.Open == b.Open &&
-		(a.Healthy == nil) == (b.Healthy == nil) && (a.Healthy == nil || *a.Healthy == *b.Healthy)
+	a.LastContact = b.LastContact
+	return reflect.DeepEqual(a, b)
 }
 
 func (s *Store) logState(before State, a *Agent) {

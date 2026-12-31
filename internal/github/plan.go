@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/code6x/opamp-roam/internal/agents"
-	"github.com/code6x/opamp-roam/internal/text"
 )
 
 // The states of a deployment that are used.
@@ -25,6 +24,8 @@ type record struct {
 	Config agents.Config `json:"config"`
 	ID     int64         `json:"id"`    // the deployment, 0: not made yet
 	State  string        `json:"state"` // its last status
+	// Unclear is set before a write, and stays when the answer does not come. Then GitHub is asked first.
+	Unclear bool `json:"unclear"`
 
 	retryAt time.Time // after an error that is about this agent only
 }
@@ -33,13 +34,22 @@ type step int
 
 const (
 	nothing step = iota
-	forget       // the record is about an older config, and is finished
+	forget       // the record is about an older config or an agent of before, and is finished
 	create       // make the deployment
 	post         // post a status
 )
 
-// next compares what is posted with what is true, and gives the next thing to do.
+// next compares what is posted with what is true, and gives the next thing to do. The agent is nil when
+// it is not in the server config any more.
+//
+// What GitHub gets are fixed texts: what an agent writes can hold something private.
 func next(rec record, a *agents.Agent, now time.Time) (do step, state, about string) {
+	if a == nil {
+		if rec.ID != 0 && rec.State != inactive {
+			return post, inactive, "the agent is not in the server config any more"
+		}
+		return forget, "", ""
+	}
 	if rec.Config != a.Wanted {
 		// A deployment that ended keeps its result: GitHub itself ends an old success.
 		if rec.ID != 0 && (rec.State == "" || rec.State == queued || rec.State == inProgress) {
@@ -57,6 +67,9 @@ func next(rec record, a *agents.Agent, now time.Time) (do step, state, about str
 	if state == rec.State {
 		return nothing, "", ""
 	}
+	if a.State == agents.Applied && a.Incomplete && rec.State == success {
+		return nothing, "", "" // it will be known soon
+	}
 	return post, state, about
 }
 
@@ -65,11 +78,11 @@ func truth(a *agents.Agent, now time.Time) (state, about string) {
 	case agents.Active:
 		return success, "applied"
 	case agents.Refused:
-		return failure, text.Clean("refused: "+a.Reason, maxDescription)
+		return failure, "the agent refused the config: the reason is in the status of the server"
 	case agents.Applied:
-		return inProgress, text.Clean("applied, but not healthy: "+a.Health, maxDescription)
+		return inProgress, "applied, but the agent is not healthy"
 	}
-	if a.Offered == a.Wanted.Hash && a.Connected(now) {
+	if a.Offered.Hash == a.Wanted.Hash && a.Connected(now) {
 		return inProgress, "sent to the agent"
 	}
 	return queued, "waiting for the agent"

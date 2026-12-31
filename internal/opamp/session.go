@@ -13,18 +13,18 @@ const sendTimeout = 2 * time.Minute
 
 // session is one WebSocket. Only its writer sends, so an older config can never go out after a newer one.
 type session struct {
-	name    string
+	place   *place
 	conn    types.Connection
 	ready   bool                          // the first message came; guarded by Server.mu
-	replies chan *protobufs.ServerToAgent // answers without the offer
+	replies chan *protobufs.ServerToAgent // answers without the news
 	wake    chan struct{}                 // there may be a new config
 	closed  chan struct{}                 // the connection is gone
 	stopped chan struct{}                 // the writer is gone
 }
 
-func newSession(name string, conn types.Connection) *session {
+func newSession(place *place, conn types.Connection) *session {
 	return &session{
-		name:    name,
+		place:   place,
 		conn:    conn,
 		replies: make(chan *protobufs.ServerToAgent),
 		wake:    make(chan struct{}, 1),
@@ -49,24 +49,30 @@ func (ss *session) reply(msg *protobufs.ServerToAgent) {
 	}
 }
 
-// write sends until the connection is gone. The config of an offer is taken just before it is sent.
-func (ss *session) write(offer func() *protobufs.ServerToAgent) {
+// write sends until the connection is gone. The news, which is the offer for example, are put in just
+// before a message is sent. They can come later too: then wait is not 0.
+func (ss *session) write(news func(*protobufs.ServerToAgent) (wait time.Duration)) {
 	defer close(ss.stopped)
+	later := time.NewTimer(0)
+	later.Stop()
 	for {
-		var msg *protobufs.ServerToAgent
+		msg, answer := &protobufs.ServerToAgent{}, false
 		select {
 		case <-ss.closed:
 			return
 		case msg = <-ss.replies:
-			if msg.ErrorResponse == nil {
-				if o := offer(); o != nil {
-					msg.RemoteConfig = o.RemoteConfig
-				}
-			}
+			answer = true
 		case <-ss.wake:
-			if msg = offer(); msg == nil {
-				continue
+		case <-later.C:
+		}
+		if msg.ErrorResponse == nil {
+			later.Stop()
+			if wait := news(msg); wait > 0 {
+				later.Reset(wait)
 			}
+		}
+		if !answer && msg.Flags == 0 && msg.RemoteConfig == nil {
+			continue
 		}
 		if err := ss.send(msg); err != nil {
 			_ = ss.conn.Disconnect() // the agent will come back

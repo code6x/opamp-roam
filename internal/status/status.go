@@ -31,7 +31,7 @@ type Agent struct {
 	Profile     string        `json:"profile"`
 	State       agents.State  `json:"state"`
 	Reason      string        `json:"reason"`
-	Healthy     *bool         `json:"healthy"` // null: it does not report its health
+	Healthy     *bool         `json:"healthy"` // null: not known, or it does not report its health
 	Health      string        `json:"health"`
 	Connected   bool          `json:"connected"`
 	LastContact time.Time     `json:"last_contact"`
@@ -42,8 +42,12 @@ type Agent struct {
 
 // NewAgent takes what is shown from the state of an agent.
 func NewAgent(a *agents.Agent, profile string, now time.Time) Agent {
+	healthy, health := a.Healthy, a.Health
+	if a.Incomplete {
+		healthy, health = nil, "not known: a message of the agent is missing"
+	}
 	return Agent{
-		Name: a.Name, Profile: profile, State: a.State, Reason: a.Reason, Healthy: a.Healthy, Health: a.Health,
+		Name: a.Name, Profile: profile, State: a.State, Reason: a.Reason, Healthy: healthy, Health: health,
 		Connected: a.Connected(now), LastContact: a.LastContact, Version: a.Version, Wanted: a.Wanted, Running: a.Running,
 	}
 }

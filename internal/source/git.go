@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/code6x/opamp-roam/internal/config"
@@ -22,17 +23,24 @@ const (
 	fetchTimeout = 2 * time.Minute
 	readTimeout  = 30 * time.Second
 	headRef      = "refs/opamp-roam/head"
+	// maxCache is how big the cache may be, and how much one fetch may bring.
+	maxCache = 64 << 20
+	// watchEvery is how often the size is looked at during a fetch.
+	watchEvery = 200 * time.Millisecond
 )
+
+var errTooMuch = errors.New("the fetch brings too much")
 
 // Git follows a branch. The bare repo on the disk is only a cache: it is made again after an error.
 type Git struct {
-	cfg  config.Git
-	repo string
+	cfg      config.Git
+	repo     string
+	maxCache int64
 }
 
 // NewGit makes a source for a git repo that keeps its cache in stateDir.
 func NewGit(cfg config.Git, stateDir string) *Git {
-	return &Git{cfg: cfg, repo: filepath.Join(stateDir, "repo.git")}
+	return &Git{cfg: cfg, repo: filepath.Join(stateDir, "repo.git"), maxCache: maxCache}
 }
 
 // Fetch gets the branch, and reads its files when the commit is a new one.
@@ -47,16 +55,18 @@ func (g *Git) Fetch(ctx context.Context, seen string) (*Snapshot, error) {
 }
 
 func (g *Git) fetch(ctx context.Context, seen string) (*Snapshot, error) {
+	if dirSize(g.repo) > g.maxCache {
+		// The objects of old commits stay for weeks.
+		if err := os.RemoveAll(g.repo); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := os.Stat(filepath.Join(g.repo, "HEAD")); err != nil {
 		if _, err := g.git(ctx, readTimeout, nil, "init", "--quiet", "--bare", "--template="); err != nil {
 			return nil, err
 		}
 	}
-	// The + makes a branch that was pushed with force work.
-	refspec := "+refs/heads/" + g.cfg.Branch + ":" + headRef
-	_, err := g.git(ctx, fetchTimeout, nil, "fetch", "--quiet", "--depth=1", "--no-tags",
-		"--no-recurse-submodules", "--no-write-fetch-head", "--", g.cfg.URL, refspec)
-	if err != nil {
+	if err := g.download(ctx); err != nil {
 		return nil, err
 	}
 	out, err := g.git(ctx, readTimeout, nil, "rev-parse", "--verify", "--quiet", headRef+"^{commit}")
@@ -68,6 +78,51 @@ func (g *Git) fetch(ctx context.Context, seen string) (*Snapshot, error) {
 		return nil, nil
 	}
 	return g.read(ctx, commit)
+}
+
+// download brings the branch into the cache. It stops when that needs too much space on the disk.
+func (g *Git) download(ctx context.Context) error {
+	limit := dirSize(g.repo) + g.maxCache
+	watched, stop := context.WithCancelCause(ctx)
+	var watcher sync.WaitGroup
+	watcher.Go(func() {
+		for {
+			select {
+			case <-watched.Done():
+				return
+			case <-time.After(watchEvery):
+			}
+			if dirSize(g.repo) > limit {
+				stop(errTooMuch)
+			}
+		}
+	})
+	// The + makes a branch that was pushed with force work.
+	refspec := "+refs/heads/" + g.cfg.Branch + ":" + headRef
+	_, err := g.git(watched, fetchTimeout, nil, "fetch", "--quiet", "--depth=1", "--no-tags",
+		"--no-recurse-submodules", "--no-write-fetch-head", "--", g.cfg.URL, refspec)
+	tooMuch := errors.Is(context.Cause(watched), errTooMuch) || dirSize(g.repo) > limit
+	stop(nil)
+	watcher.Wait()
+	if tooMuch {
+		return fmt.Errorf("%w: the limit is %d bytes", errTooMuch, g.maxCache)
+	}
+	return err
+}
+
+// dirSize adds up the files. Git may take files away meanwhile, so errors do not count.
+func dirSize(dir string) int64 {
+	var size int64
+	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return nil //nolint:nilerr // see above
+		}
+		if info, err := entry.Info(); err == nil {
+			size += info.Size()
+		}
+		return nil
+	})
+	return size
 }
 
 type treeEntry struct {
@@ -88,6 +143,9 @@ func (g *Git) read(ctx context.Context, commit string) (*Snapshot, error) {
 		}
 	}
 	out, err := g.git(ctx, readTimeout, nil, "ls-tree", "-r", "-z", "-l", "--full-tree", commit+":"+g.cfg.Dir)
+	if errors.Is(err, errOutput) {
+		return nil, &BadRevisionError{commit, fmt.Errorf("more than %d files", maxFiles)}
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -29,6 +29,7 @@ const token = "github-token-SECRET-0123"
 type fakeGitHub struct {
 	mu       sync.Mutex
 	fail     func(r *http.Request) *http.Response // nil: no fault
+	lose     bool                                 // do the next write, but give an error
 	bodies   []map[string]any                     // of the new deployments; the number is the index + 1
 	statuses map[int][]newStatus
 	writes   []string // "1 queued" for a status, "phone-a 1111" for a deployment
@@ -57,31 +58,40 @@ func (g *fakeGitHub) RoundTrip(r *http.Request) (*http.Response, error) {
 			return response, nil
 		}
 	}
+	response := g.handle(r)
+	if g.lose && r.Method == "POST" {
+		g.lose = false
+		return nil, errors.New("connection reset")
+	}
+	return response, nil
+}
+
+func (g *fakeGitHub) handle(r *http.Request) *http.Response {
 	path, ok := strings.CutPrefix(r.URL.Path, "/repos/example/device-configs/deployments")
 	if !ok {
-		return answer(404, map[string]string{"message": "Not Found"}), nil
+		return answer(404, map[string]string{"message": "Not Found"})
 	}
 	var id int
-	fmt.Sscanf(path, "/%d/statuses", &id)
+	_, _ = fmt.Sscanf(path, "/%d/statuses", &id)
 	switch {
 	case r.Method == "GET" && path == "":
-		return answer(200, g.list(r.URL.Query().Get("environment"))), nil
+		return answer(200, g.list(r.URL.Query().Get("environment")))
 	case r.Method == "GET":
 		list := slices.Clone(g.statuses[id])
 		slices.Reverse(list)
-		return answer(200, list), nil
+		return answer(200, list)
 	case path == "":
 		var body map[string]any
-		json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewDecoder(r.Body).Decode(&body)
 		g.bodies = append(g.bodies, body)
 		g.wrote(fmt.Sprintf("%s %.4s", body["environment"], body["ref"]))
-		return answer(201, map[string]any{"id": len(g.bodies)}), nil
+		return answer(201, map[string]any{"id": len(g.bodies)})
 	default:
 		var body newStatus
-		json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewDecoder(r.Body).Decode(&body)
 		g.statuses[id] = append(g.statuses[id], body)
 		g.wrote(fmt.Sprintf("%d %s", id, body.State))
-		return answer(201, map[string]any{"id": 1}), nil
+		return answer(201, map[string]any{"id": 1})
 	}
 }
 
@@ -118,6 +128,7 @@ type fixture struct {
 	store  *agents.Store
 	dir    string
 	log    *bytes.Buffer
+	sink   *Sink
 	stop   func()
 }
 
@@ -128,9 +139,7 @@ func inBubble(t *testing.T, test func(f *fixture)) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		f := &fixture{t: t, github: &fakeGitHub{statuses: map[int][]newStatus{}}, dir: t.TempDir(), log: &bytes.Buffer{}}
-		if err := os.WriteFile(filepath.Join(f.dir, "token"), []byte(token+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		f.write("token", token+"\n")
 		f.store = agents.NewStore(f.dir, []string{"phone-a", "phone-b"}, slog.New(slog.DiscardHandler))
 		f.start()
 		test(f)
@@ -141,9 +150,17 @@ func inBubble(t *testing.T, test func(f *fixture)) {
 	})
 }
 
+func (f *fixture) write(name, body string) {
+	f.t.Helper()
+	if err := os.WriteFile(filepath.Join(f.dir, name), []byte(body), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func (f *fixture) start() {
 	sink := New("example/device-configs", filepath.Join(f.dir, "token"), f.dir, f.store, slog.New(slog.NewTextHandler(f.log, nil)))
 	sink.client.http.Transport = f.github
+	f.sink = sink
 	ctx, cancel := context.WithCancel(f.t.Context())
 	done := make(chan struct{})
 	go func() { sink.Run(ctx); close(done) }()
@@ -159,13 +176,13 @@ func (f *fixture) publish(c string) {
 	f.store.Publish(revision(c), map[string]*render.Config{"phone-a": config, "phone-b": {}})
 }
 
-func (f *fixture) offered(c string) {
-	f.store.Update("phone-a", func(a *agents.Agent) { a.Offered, a.Open = c+c, true })
+func (f *fixture) offered() {
+	f.store.Update("phone-a", func(a *agents.Agent) { a.Open = true; a.SetOffered(time.Now()) })
 }
 
 func (f *fixture) report(c string, result agents.Result, reason string) {
 	hash, _ := hex.DecodeString(c + c)
-	f.store.Update("phone-a", func(a *agents.Agent) { a.SetReport(hash, result, reason) })
+	f.store.Update("phone-a", func(a *agents.Agent) { a.SetReport(agents.Report{Hash: hash, Result: result, Reason: reason}) })
 }
 
 // wantWrites compares all writes until now.
@@ -185,7 +202,7 @@ func TestDeploymentGoesThroughItsStates(t *testing.T) {
 		f.wantWrites()
 		f.publish("a")
 		f.wantWrites("phone-a aaaa", "1 queued")
-		f.offered("a")
+		f.offered()
 		f.wantWrites("phone-a aaaa", "1 queued", "1 in_progress")
 		f.report("a", agents.ResultApplied, "")
 		no, yes := false, true
@@ -248,15 +265,38 @@ func TestNoConfigAnyMore(t *testing.T) {
 	})
 }
 
-func TestReasonIsCleanAndShort(t *testing.T) {
+// What an agent writes about an error can hold something private.
+func TestTextsOfAnAgentStayHere(t *testing.T) {
 	inBubble(t, func(f *fixture) {
 		f.publish("a")
-		f.report("a", agents.ResultFailed, "bad\x1b[31m\nkey "+strings.Repeat("ю", 500))
-		f.wantWrites("phone-a aaaa", "1 failure")
-		about := f.github.statuses[1][0].Description
-		if n := len([]rune(about)); n != 140 || !strings.HasPrefix(about, "refused: bad [31m key ю") {
-			t.Errorf("%d characters: %s", n, about)
+		no := false
+		f.store.Update("phone-a", func(a *agents.Agent) { a.SetHealth(&no, "PRIVATE-1") })
+		f.report("a", agents.ResultApplied, "PRIVATE-2")
+		f.wantWrites("phone-a aaaa", "1 in_progress")
+		f.report("a", agents.ResultFailed, "PRIVATE-3")
+		f.wantWrites("phone-a aaaa", "1 in_progress", "1 failure")
+		for _, status := range f.github.statuses[1] {
+			if status.Description == "" || len(status.Description) > maxDescription {
+				t.Errorf("text %q", status.Description)
+			}
 		}
+		if all := fmt.Sprint(f.github.statuses, f.github.bodies); strings.Contains(all, "PRIVATE") {
+			t.Errorf("GitHub got %s", all)
+		}
+	})
+}
+
+// A message that is missing does not take a success back.
+func TestIncompleteStateIsNoNews(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		f.publish("a")
+		f.report("a", agents.ResultApplied, "")
+		f.wantWrites("phone-a aaaa", "1 success")
+		f.store.Update("phone-a", func(a *agents.Agent) { a.Incomplete = true })
+		f.wantWrites("phone-a aaaa", "1 success")
+		no := false
+		f.store.Update("phone-a", func(a *agents.Agent) { a.Incomplete = false; a.SetHealth(&no, "") })
+		f.wantWrites("phone-a aaaa", "1 success", "1 in_progress")
 	})
 }
 
@@ -273,7 +313,7 @@ func TestRestartPostsNothingTwice(t *testing.T) {
 		}
 		f.start() // it finds its deployment on GitHub
 		f.wantWrites("phone-a aaaa", "1 queued")
-		f.offered("a")
+		f.offered()
 		f.wantWrites("phone-a aaaa", "1 queued", "1 in_progress")
 	})
 }
@@ -287,13 +327,269 @@ func TestLostAnswerMakesNoSecondDeployment(t *testing.T) {
 			}
 			lost = true // GitHub makes it, and then the connection breaks
 			var body map[string]any
-			json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.github.bodies = append(f.github.bodies, body)
 			return answer(502, "")
 		})
 		f.publish("a")
 		f.wantWrites("1 queued")
 	})
+}
+
+// loseAnswer lets GitHub take the next write, and then the connection breaks.
+func (f *fixture) loseAnswer() {
+	f.github.lose = true
+}
+
+func TestLostAnswerIsReadFromGitHub(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		f.publish("a")
+		f.wantWrites("phone-a aaaa", "1 queued")
+		f.loseAnswer()
+		f.report("a", agents.ResultApplied, "")
+		want := []string{"phone-a aaaa", "1 queued", "1 success"}
+		f.wantWrites(want...) // not two times
+		f.loseAnswer()
+		f.publish("b")
+		want = append(want, "phone-a bbbb", "2 queued")
+		f.wantWrites(want...)
+
+		// The config changes while it is not known what GitHub has.
+		f.loseAnswer()
+		f.report("b", agents.ResultApplied, "")
+		time.Sleep(time.Second)
+		f.publish("c")
+		want = append(want, "2 success", "phone-a cccc", "3 queued") // the success of 2 stays
+		f.wantWrites(want...)
+		f.github.setFail(func(r *http.Request) *http.Response {
+			if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/deployments") {
+				f.github.lose = true // made, but nobody knows
+				f.github.fail = nil
+			}
+			return nil
+		})
+		f.publish("d")
+		time.Sleep(3 * time.Second)
+		f.publish("e")
+		want = append(want, "3 inactive", "phone-a dddd", "4 inactive", "phone-a eeee", "5 queued")
+		f.wantWrites(want...)
+	})
+}
+
+// A refused question says nothing about the write before it.
+func TestLostAnswerAndRefusedQuestion(t *testing.T) {
+	for _, status := range []int{401, 403, 422, 429, 500} {
+		inBubble(t, func(f *fixture) {
+			f.publish("a")
+			f.wantWrites("phone-a aaaa", "1 queued")
+			f.loseAnswer()
+			refused := 0
+			f.github.setFail(func(r *http.Request) *http.Response {
+				if r.Method == "GET" && refused < 2 {
+					refused++
+					return answer(status, nil)
+				}
+				return nil
+			})
+			f.report("a", agents.ResultApplied, "")
+			time.Sleep(3 * agentPause)
+			f.wantWrites("phone-a aaaa", "1 queued", "1 success")
+			if refused != 2 {
+				t.Errorf("status %d: %d questions were refused", status, refused)
+			}
+		})
+	}
+}
+
+// An answer that never comes is about this agent only, and does not make many questions.
+func TestQuestionThatIsAlwaysRefused(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		f.publish("a")
+		f.wantWrites("phone-a aaaa", "1 queued")
+		f.loseAnswer()
+		questions := 0
+		f.github.setFail(func(r *http.Request) *http.Response {
+			if r.Method == "GET" {
+				questions++
+				return answer(422, nil)
+			}
+			return nil
+		})
+		f.report("a", agents.ResultApplied, "")
+		time.Sleep(agentPause)
+		f.wantWrites("phone-a aaaa", "1 queued", "1 success")
+		if questions == 0 || questions > 2 {
+			t.Errorf("%d questions in an hour", questions)
+		}
+	})
+}
+
+// A program that is killed after a write does not know that it was done.
+func TestKilledAfterAWrite(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		f.publish("a")
+		f.wantWrites("phone-a aaaa", "1 queued")
+		var before []byte
+		f.github.setFail(func(r *http.Request) *http.Response {
+			if r.Method == "POST" && before == nil {
+				before, _ = os.ReadFile(filepath.Join(f.dir, postedFile))
+			}
+			return nil
+		})
+		f.report("a", agents.ResultApplied, "")
+		f.wantWrites("phone-a aaaa", "1 queued", "1 success")
+		f.stop()
+		f.write(postedFile, string(before))
+		f.start()
+		f.wantWrites("phone-a aaaa", "1 queued", "1 success")
+	})
+}
+
+func both(hash string) map[string]*render.Config {
+	config := &render.Config{Hash: hash, Files: []render.File{{}}}
+	return map[string]*render.Config{"phone-a": config, "phone-b": config}
+}
+
+func TestRestlessAgentStopsNoOther(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		f.store.Publish(revision("a"), both("aa"))
+		f.report("a", agents.ResultApplied, "")
+		ctx, cancel := context.WithCancel(f.t.Context())
+		var group sync.WaitGroup
+		group.Go(func() {
+			for i := 0; ctx.Err() == nil; i++ {
+				healthy := i%2 == 1
+				f.store.Update("phone-a", func(a *agents.Agent) { a.SetHealth(&healthy, "") })
+				sleep(ctx, 700*time.Millisecond)
+			}
+		})
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		f.github.mu.Lock()
+		if !slices.Contains(f.github.writes, "phone-b aaaa") || !slices.Contains(f.github.writes, "2 queued") {
+			t.Errorf("writes %q", f.github.writes)
+		}
+		f.github.mu.Unlock()
+		cancel()
+		group.Wait()
+	})
+}
+
+// GitHub can have a fault that comes only with one agent.
+func TestErrorWithOneAgentStopsNoOther(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		f.github.setFail(func(r *http.Request) *http.Response {
+			if r.URL.Query().Get("environment") == "phone-a" {
+				return answer(500, nil)
+			}
+			return nil
+		})
+		f.store.Publish(revision("a"), both("aa"))
+		f.wantWrites("phone-b aaaa", "1 queued")
+	})
+}
+
+func TestReplacedDeploymentThatCannotBeEnded(t *testing.T) {
+	for _, status := range []int{404, 409, 422} {
+		inBubble(t, func(f *fixture) {
+			f.publish("a")
+			f.wantWrites("phone-a aaaa", "1 queued")
+			f.github.setFail(func(r *http.Request) *http.Response {
+				if r.Method == "POST" && strings.Contains(r.URL.Path, "/1/") {
+					return answer(status, nil)
+				}
+				return nil
+			})
+			f.publish("b")
+			f.wantWrites("phone-a aaaa", "1 queued", "phone-a bbbb", "2 queued")
+		})
+	}
+}
+
+func TestAgentThatIsTakenOut(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		f.store.Publish(revision("a"), both("aa"))
+		f.report("a", agents.ResultApplied, "")
+		want := []string{"phone-a aaaa", "phone-b aaaa", "1 success", "2 queued"}
+		f.wantWrites(want...)
+		f.stop()
+		f.store = agents.NewStore(f.dir, []string{"phone-c"}, slog.New(slog.DiscardHandler))
+		f.start()
+		want = append(want, "1 inactive", "2 inactive")
+		f.wantWrites(want...)
+		f.stop()
+		if data, _ := os.ReadFile(filepath.Join(f.dir, postedFile)); strings.Contains(string(data), "phone-a") {
+			t.Errorf("not forgotten: %s", data)
+		}
+		f.start()
+		f.wantWrites(want...)
+	})
+}
+
+func TestRemovedAgentThatCannotBeEnded(t *testing.T) {
+	for _, status := range []int{404, 409, 422} {
+		inBubble(t, func(f *fixture) {
+			f.publish("a")
+			f.wantWrites("phone-a aaaa", "1 queued")
+			f.stop()
+			f.github.setFail(func(r *http.Request) *http.Response {
+				if r.Method == "POST" {
+					return answer(status, nil)
+				}
+				return nil
+			})
+			f.store = agents.NewStore(f.dir, []string{"phone-c"}, slog.New(slog.DiscardHandler))
+			f.start()
+			f.wantWrites("phone-a aaaa", "1 queued")
+			f.stop()
+			if data, _ := os.ReadFile(filepath.Join(f.dir, postedFile)); strings.Contains(string(data), "phone-a") {
+				t.Errorf("status %d: not forgotten: %s", status, data)
+			}
+		})
+	}
+}
+
+func TestOldErrorDoesNotStay(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		yes, no := true, false
+		f.publish("a")
+		f.report("a", agents.ResultApplied, "")
+		f.wantWrites("phone-a aaaa", "1 success")
+		f.github.setFail(func(*http.Request) *http.Response { return answer(502, nil) })
+		f.store.Update("phone-a", func(a *agents.Agent) { a.SetHealth(&no, "") })
+		f.wantWrites("phone-a aaaa", "1 success")
+		if f.sink.Problem() == "" {
+			t.Error("no error is shown")
+		}
+		f.store.Update("phone-a", func(a *agents.Agent) { a.SetHealth(&yes, "") })
+		f.github.setFail(nil)
+		time.Sleep(maxPause)
+		f.wantWrites("phone-a aaaa", "1 success")
+		if problem := f.sink.Problem(); problem != "" {
+			t.Errorf("nothing is missing, and this is shown: %s", problem)
+		}
+	})
+}
+
+// The clock of this computer can be wrong, or jump.
+func TestWaitHasALimit(t *testing.T) {
+	now := time.Now()
+	for name, header := range map[string][2]string{
+		"clock is late": {"X-RateLimit-Reset", fmt.Sprint(now.Add(72 * time.Hour).Unix())},
+		"seconds":       {"Retry-After", "99999999999999"},
+		"date":          {"Retry-After", now.Add(72 * time.Hour).UTC().Format(http.TimeFormat)},
+	} {
+		h := http.Header{"X-Ratelimit-Remaining": {"0"}}
+		h.Set(header[0], header[1])
+		if wait := askedWait(h, now); wait != maxWait {
+			t.Errorf("%s: %v", name, wait)
+		}
+	}
+	for _, seconds := range []string{"-5", "0"} {
+		if wait := askedWait(http.Header{"Retry-After": {seconds}}, now); wait != 0 {
+			t.Errorf("%s seconds: %v", seconds, wait)
+		}
+	}
 }
 
 func TestGitHubIsDown(t *testing.T) {
@@ -392,7 +688,7 @@ func TestDeploymentThatWasDeleted(t *testing.T) {
 		f.github.mu.Lock()
 		f.github.bodies[0]["environment"] = "deleted"
 		f.github.mu.Unlock()
-		f.offered("a")
+		f.offered()
 		f.wantWrites("phone-a aaaa", "1 queued", "phone-a aaaa", "2 in_progress")
 	})
 }
@@ -400,7 +696,7 @@ func TestDeploymentThatWasDeleted(t *testing.T) {
 func TestAgentThatPollsGoesAway(t *testing.T) {
 	inBubble(t, func(f *fixture) {
 		f.publish("a")
-		f.store.Update("phone-a", func(a *agents.Agent) { a.Offered, a.Polls, a.LastContact = "aa", true, time.Now() })
+		f.store.Update("phone-a", func(a *agents.Agent) { a.Polls, a.LastContact = true, time.Now(); a.SetOffered(a.LastContact) })
 		f.wantWrites("phone-a aaaa", "1 in_progress")
 		time.Sleep(10 * time.Minute)
 		f.wantWrites("phone-a aaaa", "1 in_progress", "1 queued")
@@ -410,18 +706,20 @@ func TestAgentThatPollsGoesAway(t *testing.T) {
 func TestTokenFileProblem(t *testing.T) {
 	inBubble(t, func(f *fixture) {
 		f.stop()
-		os.WriteFile(filepath.Join(f.dir, "token"), []byte("SECRET with spaces"), 0o600)
+		f.write("token", "SECRET with spaces")
 		f.start()
 		f.publish("a")
 		f.wantWrites()
-		os.WriteFile(filepath.Join(f.dir, "token"), []byte(token), 0o600)
+		f.write("token", token)
 		f.wantWrites("phone-a aaaa", "1 queued") // a new token needs no restart
 	})
 }
 
 func TestRedirectIsNotFollowed(t *testing.T) {
 	c := newClient("example/device-configs", filepath.Join(t.TempDir(), "token"))
-	os.WriteFile(c.tokenFile, []byte(token), 0o600)
+	if err := os.WriteFile(c.tokenFile, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	g := &fakeGitHub{fail: func(*http.Request) *http.Response {
 		return answer(307, map[string]string{"message": "Moved"}, "Location", "https://example.com/")
 	}}

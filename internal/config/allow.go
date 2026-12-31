@@ -53,19 +53,24 @@ func (a *Allow) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
-var errNotAnEntry = errors.New("an entry must be a text or a list of keys")
+var errNotAnEntry = errors.New("an entry must be a text or a list of keys. Put a number in quotes")
+
+func isText(node *yaml.Node) bool { return node.Kind == yaml.ScalarNode && node.ShortTag() == "!!str" }
 
 func allowEntry(node *yaml.Node) ([]string, error) {
 	var keys []string
-	switch node.Kind {
-	case yaml.ScalarNode:
+	switch {
+	case isText(node):
 		keys = strings.Split(node.Value, ".")
 		if slices.Contains(keys, "") {
 			return nil, fmt.Errorf("%q has an empty key", node.Value)
 		}
-	case yaml.SequenceNode:
-		if err := node.Decode(&keys); err != nil {
-			return nil, errNotAnEntry
+	case node.Kind == yaml.SequenceNode:
+		for _, key := range node.Content {
+			if !isText(key) {
+				return nil, fmt.Errorf("the key %q is not a text: put it in quotes", key.Value)
+			}
+			keys = append(keys, key.Value)
 		}
 		if len(keys) == 0 {
 			return nil, errors.New("an entry without keys")

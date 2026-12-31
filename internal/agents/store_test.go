@@ -34,7 +34,7 @@ func wanted(hashes ...string) map[string]*render.Config {
 
 func report(s *Store, hash string, result Result, reason string) Agent {
 	raw, _ := hex.DecodeString(hash)
-	a := s.Update("a", func(a *Agent) { a.SetReport(raw, result, reason) })
+	a := s.Update("a", func(a *Agent) { a.SetReport(Report{Hash: raw, Result: result, Reason: reason}) })
 	return a
 }
 
@@ -56,6 +56,8 @@ func TestStates(t *testing.T) {
 	step("wanted", s.List()[0], Waiting)
 	step("applying", report(s, "aa", ResultApplying, ""), Waiting)
 	step("applied, no health", report(s, "aa", ResultApplied, ""), Active)
+	step("messages are missing", s.Update("a", func(a *Agent) { a.Incomplete = true }), Applied)
+	step("the full state is there", s.Update("a", func(a *Agent) { a.Incomplete = false }), Active)
 	step("not healthy", health(&no), Applied)
 	step("healthy", health(&yes), Active)
 	s.Publish("r2", wanted("bb"))
@@ -68,7 +70,7 @@ func TestStates(t *testing.T) {
 	}
 	s.Publish("r3", wanted(""))
 	step("no config", s.List()[0], None)
-	if lines := strings.Count(log.String(), "agent state"); lines != 7 {
+	if lines := strings.Count(log.String(), "agent state"); lines != 9 {
 		t.Errorf("%d log lines, want one for each change of a state:\n%s", lines, log)
 	}
 }
@@ -100,6 +102,48 @@ func TestRevisionOfAConfig(t *testing.T) {
 	}
 }
 
+// An agent can come back after many commits. What it got before it went away has a name still.
+func TestRevisionOfTheLastOffer(t *testing.T) {
+	s, _ := newStore(t, t.TempDir())
+	s.Publish("r1", wanted("aa"))
+	s.Update("a", func(a *Agent) { a.SetOffered(time.Now()) })
+	for i := range 3 * maxKnown {
+		s.Publish(fmt.Sprint("n", i), wanted(fmt.Sprintf("%04x", i)))
+	}
+	if got := report(s, "aa", ResultApplied, "").Running; got != (Config{"aa", "r1"}) {
+		t.Errorf("running %v", got)
+	}
+}
+
+func TestAgentWithoutAConfigRunsNothing(t *testing.T) {
+	s, _ := newStore(t, t.TempDir())
+	s.Publish("r1", wanted("aa"))
+	report(s, "aa", ResultApplied, "")
+	if got := report(s, "", "", ""); got.Running != (Config{}) || got.State != Waiting {
+		t.Errorf("after an empty hash: %+v", got)
+	}
+	if got := report(s, "aa", ResultFailed, "no"); got.Running != (Config{}) || got.State != Refused {
+		t.Errorf("after it refused its first config: %+v", got)
+	}
+}
+
+// A refusal is about the config that is wanted now.
+func TestRefusal(t *testing.T) {
+	s, _ := newStore(t, t.TempDir())
+	s.Publish("r1", wanted("aa"))
+	report(s, "aa", ResultFailed, "no")
+	if got := report(s, "aa", ResultApplying, ""); got.State != Refused || got.Reason != "no" {
+		t.Errorf("it tries again: %+v", got)
+	}
+	if got := report(s, "aa", ResultApplied, ""); got.State != Active || got.Reason != "" {
+		t.Errorf("it took it after all: %+v", got)
+	}
+	s.Publish("r2", wanted("bb"))
+	if got := report(s, "aa", ResultFailed, "late"); got.State != Waiting || got.Reason != "" {
+		t.Errorf("a late report about an older config: %+v", got)
+	}
+}
+
 func TestPublishGivesTheConfig(t *testing.T) {
 	s, _ := newStore(t, t.TempDir())
 	if _, config := s.Get("a"); config != nil {
@@ -123,13 +167,13 @@ func TestStateAfterARestart(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	s.Publish("r1", wanted("aa", "bb"))
 	report(s, "aa", ResultApplied, "")
-	s.Update("a", func(a *Agent) { a.LastContact, a.Open = now, true; a.SetVersion("1.2") })
+	s.Update("a", func(a *Agent) { a.LastContact, a.Open = now, true; a.SetVersion("1.2"); a.SetOffered(now) })
 	cancel()
 	<-done
 
 	s, log := newStore(t, dir)
 	a := s.List()[0]
-	if a.State != Active || a.Wanted != (Config{"aa", "r1"}) || a.Version != "1.2" || !a.LastContact.Equal(now) || a.Open {
+	if a.State != Active || a.Wanted != (Config{"aa", "r1"}) || a.Version != "1.2" || a.Offered != a.Wanted || !a.LastContact.Equal(now) || a.Open {
 		t.Errorf("after a restart: %+v", a)
 	}
 	s.Publish("r2", wanted("aa", "bb"))
@@ -163,7 +207,9 @@ func TestChangeBeforeRunIsSaved(t *testing.T) {
 
 func TestBrokenStateFile(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, stateFile), []byte("{"), 0o600)
+	if err := os.WriteFile(filepath.Join(dir, stateFile), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	s, log := newStore(t, dir)
 	if len(s.List()) != 2 || !strings.Contains(log.String(), "cannot be read") {
 		t.Errorf("agents %v, log %s", s.List(), log)
@@ -207,7 +253,7 @@ func TestWatch(t *testing.T) {
 
 func TestLongHash(t *testing.T) {
 	var a Agent
-	a.SetReport(make([]byte, 100000), ResultApplied, "")
+	a.SetReport(Report{Hash: make([]byte, 100000), Result: ResultApplied})
 	if len(a.Reported) != 2*maxHash {
 		t.Errorf("%d characters are kept", len(a.Reported))
 	}

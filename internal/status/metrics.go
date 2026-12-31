@@ -2,6 +2,7 @@ package status
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,9 +20,10 @@ func (m *metricsText) family(name, kind, help string) {
 // sample writes one line. The labels are pairs of a name and a value.
 func (m *metricsText) sample(name string, value float64, labels ...string) {
 	m.WriteString(name)
-	for i := 0; i < len(labels); i += 2 {
-		m.WriteString(map[bool]string{true: "{", false: ","}[i == 0])
-		fmt.Fprintf(m, `%s="%s"`, labels[i], escapeLabel.Replace(labels[i+1]))
+	between := "{"
+	for label := range slices.Chunk(labels, 2) {
+		fmt.Fprintf(m, `%s%s="%s"`, between, label[0], escapeLabel.Replace(label[1]))
+		between = ","
 	}
 	if len(labels) > 0 {
 		m.WriteString("}")

@@ -82,3 +82,23 @@ func TestOfflineCommands(t *testing.T) {
 		})
 	}
 }
+
+// GitHub refuses a comment with more than 65536 characters, and then nobody would see the error.
+func TestLongErrorFitsIntoAComment(t *testing.T) {
+	var names, wrong strings.Builder
+	files := map[string]string{}
+	for i := range 20 {
+		fmt.Fprintf(&wrong, `"%s%d":1,`, strings.Repeat("k", 300), i)
+	}
+	for i := range 20 {
+		fmt.Fprintf(&names, "  car-%d: {profile: android}\n", i)
+		files[fmt.Sprintf("android/agents/car-%d/config.json", i)] = "{" + strings.TrimSuffix(wrong.String(), ",") + "}"
+	}
+	text := fmt.Sprintf(serverConfig, "/not/there", "https://example.com/configs.git")
+	text = strings.Replace(text, "  phone-b: {profile: android}\n", names.String(), 1)
+	cfg := folder(t, map[string]string{"server.yaml": text}) + "/server.yaml"
+	code, out, errOut := command(t, "diff", "--config", cfg, "--old", folder(t, nil), "--new", folder(t, files), "--markdown")
+	if code != 1 || len(errOut) < 65536 || len(out) > 60000 || !strings.HasSuffix(out, "…\n```\n") {
+		t.Errorf("code %d, %d bytes for the comment, %d in the log", code, len(out), len(errOut))
+	}
+}

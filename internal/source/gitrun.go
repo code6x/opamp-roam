@@ -68,8 +68,11 @@ func (g *Git) git(ctx context.Context, timeout time.Duration, stdin io.Reader, a
 	if err == nil {
 		return stdout.buf.Bytes(), nil
 	}
-	if ctx.Err() != nil {
+	switch {
+	case ctx.Err() != nil:
 		err = ctx.Err()
+	case stdout.full:
+		err = errOutput
 	}
 	return nil, fmt.Errorf("git %s: %w: %s", args[0], err, text.Clean(redact(stderr.buf.String(), token), 500))
 }
@@ -111,6 +114,10 @@ func (g *Git) env(token string) []string {
 		{"http.lowSpeedLimit", "1000"},
 		{"http.lowSpeedTime", "30"},
 		{"init.defaultBranch", "main"},
+		// What comes in goes to the disk at once and is not kept in memory: a small pack can hold a huge
+		// file.
+		{"fetch.unpackLimit", "1"},
+		{"core.bigFileThreshold", "1m"},
 		// The clean-up after a fetch must not go on in the background.
 		{"gc.autoDetach", "false"},
 		{"maintenance.autoDetach", "false"},
@@ -152,15 +159,19 @@ type limited struct {
 	buf  bytes.Buffer
 	max  int
 	drop bool
+	full bool
 }
+
+var errOutput = errors.New("too much output")
 
 func (l *limited) Write(p []byte) (int, error) {
 	space := l.max - l.buf.Len()
 	if len(p) <= space {
 		return l.buf.Write(p)
 	}
+	l.full = true
 	if !l.drop {
-		return 0, errors.New("too much output")
+		return 0, errOutput
 	}
 	l.buf.Write(p[:space])
 	return len(p), nil

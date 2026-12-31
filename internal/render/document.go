@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -32,29 +33,20 @@ func parse(format config.Format, raw []byte) (*document, error) {
 	return doc, err
 }
 
-// write gives the text for the agent. YAML that was not merged goes out byte for byte.
+// write gives the text for the agent.
 func (d *document) write() ([]byte, error) {
-	switch {
-	case d.format == config.JSON:
+	if d.format == config.JSON {
 		return writeJSON(d.json)
-	case d.raw == nil:
-		return writeYAML(d.yaml)
 	}
-	return d.raw, nil
+	return writeYAML(d.yaml)
 }
 
-// merge lays the documents over each other. The last one wins.
-func merge(docs []*document) *document {
-	merged := *docs[0]
-	merged.raw = nil
-	for _, doc := range docs[1:] {
-		if merged.format == config.JSON {
-			merged.json = mergeJSON(merged.json, doc.json)
-		} else {
-			merged.yaml = mergeYAML(merged.yaml, doc.yaml)
-		}
+// merge lays another document over this one.
+func (d *document) merge(over *document) *document {
+	if d.format == config.JSON {
+		return &document{format: d.format, json: mergeJSON(d.json, over.json)}
 	}
-	return &merged
+	return &document{format: d.format, yaml: mergeYAML(d.yaml, over.yaml)}
 }
 
 // Value is one value of a file, and the keys that lead to it.
@@ -98,7 +90,8 @@ func walkJSON(path []string, value any, visit func([]string, any)) {
 }
 
 func walkYAML(path []string, node *yaml.Node, visit func([]string, any)) {
-	if node.Kind != yaml.MappingNode || len(node.Content) == 0 {
+	// An object with a tag of its own can be anything for the agent, so it is one value.
+	if node.Kind != yaml.MappingNode || len(node.Content) == 0 || node.ShortTag() != mapTag {
 		visit(path, node)
 		return
 	}
@@ -108,38 +101,10 @@ func walkYAML(path []string, node *yaml.Node, visit func([]string, any)) {
 }
 
 func valueText(value any) string {
-	node, ok := value.(*yaml.Node)
-	if !ok {
-		text, _ := writeJSON(value)
-		return string(text)
+	if node, ok := value.(*yaml.Node); ok {
+		return yamlText(node)
 	}
-	return yamlText(node)
-}
-
-// yamlText writes a value on one line. An alias is not followed: that could grow without an end.
-func yamlText(node *yaml.Node) string {
-	parts := make([]string, 0, len(node.Content))
-	switch node.Kind {
-	case yaml.AliasNode:
-		return "*" + node.Value
-	case yaml.SequenceNode:
-		for _, child := range node.Content {
-			parts = append(parts, yamlText(child))
-		}
-		return "[" + strings.Join(parts, ", ") + "]"
-	case yaml.MappingNode:
-		for key, child := range pairs(node) {
-			parts = append(parts, yamlText(key)+": "+yamlText(child))
-		}
-		return "{" + strings.Join(parts, ", ") + "}"
-	}
-	switch node.ShortTag() {
-	case "!!null":
-		return "null"
-	case "!!bool", "!!int", "!!float", "!!timestamp":
-		return node.Value
-	}
-	return fmt.Sprintf("%q", node.Value)
+	return jsonText(value)
 }
 
 // checkAllowed compares each value with the allow list.
@@ -147,55 +112,67 @@ func (d *document) checkAllowed(allow config.Allow) error {
 	if allow.All {
 		return nil
 	}
-	if d.format == config.YAML {
-		if err := errors.Join(checkPlain(d.yaml), checkLineBreaks(d.raw)); err != nil {
-			return err
-		}
+	if err := d.checkReaders(); err != nil {
+		return err
 	}
-	var errs []error
+	var errs problems
 	d.walk(func(path []string, value any) {
 		if len(path) == 0 && isEmptyObject(value) {
 			return // `{}` sets nothing. It is the way to take all settings away.
 		}
 		if !allow.Match(path) {
-			errs = append(errs, notAllowed(path))
+			errs.add(func() error { return notAllowed(path) })
 		}
 	})
-	return errors.Join(firsts(errs)...)
+	return errs.err()
 }
 
 func notAllowed(path []string) error {
 	if len(path) == 0 {
 		return errors.New("the file must hold an object")
 	}
-	return fmt.Errorf("%s is not allowed by the server config", PathText(path))
+	return fmt.Errorf("%.*s is not allowed by the server config", maxShownText, PathText(path))
 }
 
 func isEmptyObject(value any) bool {
 	if node, ok := value.(*yaml.Node); ok {
-		return node.Kind == yaml.MappingNode
+		return node.Kind == yaml.MappingNode && len(node.Content) == 0
 	}
-	_, ok := value.(map[string]any)
-	return ok
+	object, ok := value.(map[string]any)
+	return ok && len(object) == 0
 }
 
-// PathText writes a path with dots. A key that has a dot is put in quotes.
+// checkReaders refuses what an agent can read in another way than this server: the allow list would
+// be compared with other keys than the ones that the agent sees.
+func (d *document) checkReaders() error {
+	if d.format == config.JSON {
+		return checkJSONReaders(d.json)
+	}
+	return errors.Join(checkLineBreaks(d.raw), checkPlain(d.yaml), checkYAMLReaders(d.yaml))
+}
+
+// checkKey and checkText are for the OpenTelemetry Collector.
+func checkKey(key string) error {
+	if strings.Contains(key, "::") {
+		return fmt.Errorf("the key %.*q: `::` is not allowed here, some agents read it as two keys", maxShownText, key)
+	}
+	return nil
+}
+
+func checkText(value string) error {
+	if strings.Contains(value, "${") {
+		return fmt.Errorf("the value %.*q: `${` is not allowed here, some agents put a file or a variable in its place", maxShownText, value)
+	}
+	return nil
+}
+
+// PathText writes a path with dots. A key that has a dot or is not easy to read is put in quotes.
 func PathText(path []string) string {
 	parts := make([]string, len(path))
 	for i, key := range path {
-		parts[i] = key
-		if quoted := fmt.Sprintf("%q", key); key == "" || strings.Contains(key, ".") || quoted != `"`+key+`"` {
-			parts[i] = quoted
+		if parts[i] = printable(key); key == "" || strings.Contains(key, ".") {
+			parts[i] = strconv.Quote(key)
 		}
 	}
 	return strings.Join(parts, ".")
-}
-
-// firsts keeps an error text short enough to read.
-func firsts(errs []error) []error {
-	const most = 20
-	if len(errs) <= most {
-		return errs
-	}
-	return append(errs[:most:most], fmt.Errorf("and %d more", len(errs)-most))
 }

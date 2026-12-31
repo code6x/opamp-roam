@@ -88,15 +88,23 @@ func (c *client) find(ctx context.Context, agent string, config agents.Config) (
 		json.Unmarshal(last[0].Payload, &about) != nil || about.ConfigHash != config.Hash {
 		return 0, "", nil
 	}
-	var statuses []newStatus
-	path := fmt.Sprintf("/deployments/%d/statuses?per_page=1", last[0].ID)
-	if err := c.call(ctx, http.MethodGet, path, nil, &statuses); err != nil {
+	state, err = c.state(ctx, last[0].ID)
+	if err != nil {
 		return 0, "", err
 	}
-	if len(statuses) > 0 {
-		state = statuses[0].State
-	}
 	return last[0].ID, state, nil
+}
+
+// state reads the last status of a deployment. It is empty when there is none.
+func (c *client) state(ctx context.Context, id int64) (string, error) {
+	var statuses []newStatus
+	if err := c.call(ctx, http.MethodGet, fmt.Sprintf("/deployments/%d/statuses?per_page=1", id), nil, &statuses); err != nil {
+		return "", err
+	}
+	if len(statuses) == 0 {
+		return "", nil
+	}
+	return statuses[0].State, nil
 }
 
 func (c *client) create(ctx context.Context, agent string, config agents.Config) (int64, error) {
@@ -166,19 +174,24 @@ func newAPIError(response *http.Response, data []byte) *apiError {
 	return &apiError{response.StatusCode, text.Clean(about.Message, 200), askedWait(response.Header, time.Now())}
 }
 
+// maxWait is the longest time to be quiet. GitHub counts its limits for an hour. The clocks of the two
+// can differ, and a wrong one must not stop the sink for days.
+const maxWait = time.Hour
+
 // askedWait reads how long GitHub wants us to be quiet.
 func askedWait(header http.Header, now time.Time) time.Duration {
+	limited := func(d time.Duration) time.Duration { return min(max(d, 0), maxWait) }
 	if after := header.Get("Retry-After"); after != "" {
 		if seconds, err := strconv.Atoi(after); err == nil {
-			return time.Duration(seconds) * time.Second
+			return limited(time.Duration(min(seconds, int(maxWait/time.Second))) * time.Second)
 		}
 		if at, err := http.ParseTime(after); err == nil {
-			return max(at.Sub(now), 0)
+			return limited(at.Sub(now))
 		}
 	}
 	if header.Get("X-RateLimit-Remaining") == "0" {
 		if reset, err := strconv.ParseInt(header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-			return max(time.Unix(reset, 0).Sub(now), 0) + time.Second
+			return limited(time.Unix(reset, 0).Sub(now) + time.Second)
 		}
 	}
 	return 0

@@ -120,7 +120,7 @@ func (g *Git) check(p *problems) {
 	switch {
 	case u.Scheme == "ssh" && !ssh:
 		p.add("source.git: ssh needs key_file and known_hosts_file")
-	case u.Scheme == "ssh" && !(sshPathPattern.MatchString(g.KeyFile) && sshPathPattern.MatchString(g.KnownHostsFile)):
+	case u.Scheme == "ssh" && (!sshPathPattern.MatchString(g.KeyFile) || !sshPathPattern.MatchString(g.KnownHostsFile)):
 		p.add("source.git: key_file and known_hosts_file may have only letters, digits and _ . / @ + -")
 	case u.Scheme != "ssh" && (g.KeyFile != "" || g.KnownHostsFile != ""):
 		p.add("source.git: key_file and known_hosts_file are for ssh")

@@ -24,9 +24,11 @@ import (
 const (
 	// maxConnections is for one agent: a new connection may come before the old one is closed.
 	maxConnections = 4
-	pingEvery      = 45 * time.Second
-	pongTimeout    = 2 * time.Minute
-	logEvery       = time.Minute
+	// moreConnections is for all that have no login yet.
+	moreConnections = 100
+	pingEvery       = 45 * time.Second
+	pongTimeout     = 2 * time.Minute
+	logEvery        = time.Minute
 )
 
 // Server is the OpAMP server. When it holds mu it does not wait for the network.
@@ -38,6 +40,7 @@ type Server struct {
 	handler     server.HTTPHandlerFunc
 	http        *http.Server
 	refuseAfter time.Duration
+	maxOpen     int // connections of all agents together
 	now         func() time.Time
 
 	Offers      atomic.Int64
@@ -48,13 +51,14 @@ type Server struct {
 	loggedAt time.Time // the last line about a wrong login
 }
 
-type nameKey struct{}
+type placeKey struct{}
 
 // New makes a server that is not listening yet.
 func New(path string, store *agents.Store, tokens *Tokens, log *slog.Logger) (*Server, error) {
 	s := &Server{
 		store: store, tokens: tokens, log: log,
-		refuseAfter: time.Second, now: time.Now, peers: map[string]*peer{},
+		refuseAfter: time.Second, maxOpen: maxConnections*len(store.List()) + moreConnections,
+		now: time.Now, peers: map[string]*peer{},
 	}
 	s.lib = server.New(libLogger{log})
 	handler, connContext, err := s.lib.Attach(server.Settings{
@@ -70,6 +74,12 @@ func New(path string, store *agents.Store, tokens *Tokens, log *slog.Logger) (*S
 	s.handler = handler
 	mux := http.NewServeMux()
 	mux.HandleFunc(path, s.serve)
+	if path != "/" {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			hangUp(w, time.Second)
+			http.NotFound(w, r)
+		})
+	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true) // a WebSocket needs HTTP/1.1
 	s.http = &http.Server{
@@ -88,6 +98,7 @@ func New(path string, store *agents.Store, tokens *Tokens, log *slog.Logger) (*S
 
 // Serve answers until Stop. A nil certificate means that a proxy does TLS.
 func (s *Server) Serve(listener net.Listener, certificate *tls.Certificate) error {
+	listener = newLimitListener(listener, s.maxOpen)
 	var err error
 	if certificate == nil {
 		err = s.http.Serve(listener)
@@ -113,13 +124,34 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, r)
 		return
 	}
-	if !s.enter(name) {
+	place := s.enter(name)
+	if place == nil {
 		w.Header().Set("Retry-After", "30")
 		http.Error(w, "too many connections of this agent", http.StatusServiceUnavailable)
 		return
 	}
-	defer s.leave(name)
-	s.handler(w, r.WithContext(context.WithValue(r.Context(), nameKey{}, name)))
+	r = r.WithContext(context.WithValue(r.Context(), placeKey{}, place))
+	if isPoll(r) {
+		defer place.back()
+		s.handler(w, r)
+		return
+	}
+	up := &upgrade{ResponseWriter: w, place: place}
+	defer func() {
+		if !up.done {
+			place.back()
+		}
+	}()
+	s.handler(up, r)
+}
+
+// isPoll tells a plain HTTP request from a WebSocket as the library does.
+func isPoll(r *http.Request) bool { return r.Header.Get("Content-Type") == "application/x-protobuf" }
+
+// hangUp ends the connection after the answer, and does not wait longer for the rest of the request.
+func hangUp(w http.ResponseWriter, wait time.Duration) {
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(wait))
 }
 
 // refuse answers late, to make guessing slow. Only this request waits: behind a proxy all agents
@@ -127,6 +159,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 func (s *Server) refuse(w http.ResponseWriter, r *http.Request) {
 	s.WrongLogins.Add(1)
 	s.logWrongLogin(r)
+	hangUp(w, s.refuseAfter)
 	select {
 	case <-time.After(s.refuseAfter):
 	case <-r.Context().Done():
@@ -164,41 +197,24 @@ func (s *Server) peer(name string) *peer {
 	return p
 }
 
-func (s *Server) enter(name string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.peer(name)
-	if p.open+p.busy >= maxConnections {
-		return false
-	}
-	p.busy++
-	return true
-}
-
-func (s *Server) leave(name string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.peer(name).busy--
-}
-
 // connecting makes the callbacks of one connection or one HTTP request.
 func (s *Server) connecting(r *http.Request) types.ConnectionResponse {
-	name := r.Context().Value(nameKey{}).(string)
-	if r.Header.Get("Content-Type") == "application/x-protobuf" {
+	place := r.Context().Value(placeKey{}).(*place)
+	if isPoll(r) {
 		return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
 			OnMessage: func(_ context.Context, _ types.Connection, msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
-				return s.poll(name, msg)
+				return s.poll(place, msg)
 			},
 		}}
 	}
 	var ss *session // the library calls these one after the other
 	return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
 		OnConnected: func(_ context.Context, conn types.Connection) {
-			ss = newSession(name, conn)
+			ss = newSession(place, conn)
 			s.connected(ss)
 		},
 		OnMessage: func(_ context.Context, _ types.Connection, msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
-			if answer := s.receive(name, ss, msg); answer != nil {
+			if answer := s.hear(ss, msg); answer != nil {
 				ss.reply(answer)
 			}
 			return nil // the writer of the session sends it
@@ -208,85 +224,110 @@ func (s *Server) connecting(r *http.Request) types.ConnectionResponse {
 }
 
 func (s *Server) connected(ss *session) {
+	name := ss.place.name
 	s.mu.Lock()
-	p := s.peer(ss.name)
-	p.open++
-	before := p.current
-	p.current = ss
-	p.sent = "" // what was sent on the old connection may be lost
-	s.store.Update(ss.name, func(a *agents.Agent) { a.Open, a.LastContact = true, s.now() })
-	s.mu.Unlock()
-	if before != nil {
-		_ = before.conn.Disconnect()
+	p := s.peer(name)
+	old := ss // a newer one was heard already
+	if ss.place.number > p.newest {
+		p.newest = ss.place.number
+		old, p.current = p.current, ss
+		p.lost() // what was sent on the old connection
+		s.store.Update(name, func(a *agents.Agent) { a.Open, a.LastContact = true, s.now() })
 	}
-	s.log.Debug("connected", "agent", ss.name)
-	go ss.write(func() *protobufs.ServerToAgent { return s.offer(ss.name, ss) })
+	s.mu.Unlock()
+	if old != nil {
+		_ = old.conn.Disconnect()
+	}
+	s.log.Debug("connected", "agent", name)
+	go ss.write(func(msg *protobufs.ServerToAgent) time.Duration {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if p.current != ss || !ss.ready {
+			return 0
+		}
+		return s.news(name, msg)
+	})
 }
 
 func (s *Server) disconnected(ss *session) {
 	close(ss.closed)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.peer(ss.name)
-	p.open--
+	p := s.peer(ss.place.name)
 	if p.current != ss {
 		return // a newer connection took its place, so the agent is not away
 	}
 	p.current = nil
-	s.store.Update(ss.name, func(a *agents.Agent) { a.Open = false })
-	s.log.Debug("disconnected", "agent", ss.name)
+	s.store.Update(ss.place.name, func(a *agents.Agent) { a.Open = false })
+	s.log.Debug("disconnected", "agent", ss.place.name)
+}
+
+// hear takes a message of a WebSocket and gives the answer without the news. Nil means no answer.
+func (s *Server) hear(ss *session, msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.peer(ss.place.name).current != ss {
+		return nil // a last message on a connection that was replaced
+	}
+	answer := s.receive(ss.place.name, msg, false)
+	ss.ready = ss.ready || answer != nil && answer.ErrorResponse == nil
+	return answer
 }
 
 // poll answers one HTTP request.
-func (s *Server) poll(name string, msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
-	s.closeWebSocket(name)
-	answer := s.receive(name, nil, msg)
-	if answer != nil && answer.ErrorResponse == nil {
-		if offer := s.offer(name, nil); offer != nil {
-			answer.RemoteConfig = offer.RemoteConfig
+func (s *Server) poll(place *place, msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+	s.mu.Lock()
+	p := s.peer(place.name)
+	goodbye := msg.AgentDisconnect != nil
+	if place.number < p.newest || goodbye && p.current != nil {
+		s.mu.Unlock()
+		if goodbye {
+			return nil
 		}
+		// A newer connection or request was faster, so this one tells nothing new.
+		return &protobufs.ServerToAgent{InstanceUid: msg.InstanceUid, Capabilities: capabilities}
+	}
+	p.newest = place.number
+	before := s.letGo(place.name) // the agent came back over HTTP
+	answer := s.receive(place.name, msg, true)
+	if answer != nil && answer.ErrorResponse == nil {
+		s.news(place.name, answer)
+	}
+	s.mu.Unlock()
+	if before != nil {
+		_ = before.conn.Disconnect()
 	}
 	return answer
 }
 
-// closeWebSocket is for an agent that comes back over HTTP.
-func (s *Server) closeWebSocket(name string) {
-	s.mu.Lock()
+// letGo takes the WebSocket of an agent out of use. The caller has mu, and closes the WebSocket without it.
+func (s *Server) letGo(name string) *session {
 	p := s.peer(name)
 	before := p.current
 	if before != nil {
 		p.current = nil
 		s.store.Update(name, func(a *agents.Agent) { a.Open = false })
 	}
-	s.mu.Unlock()
-	if before != nil {
-		_ = before.conn.Disconnect()
-	}
+	return before
 }
 
-// receive takes a message in and makes the answer, without the offer. Nil means no answer. For HTTP
-// the session is nil.
-func (s *Server) receive(name string, ss *session, msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+// receive takes a message in and makes the answer, without the news. Nil means no answer. The caller has mu.
+func (s *Server) receive(name string, msg *protobufs.AgentToServer, polls bool) *protobufs.ServerToAgent {
 	newID := msg.Flags&uint64(protobufs.AgentToServerFlags_AgentToServerFlags_RequestInstanceUid) != 0
 	if len(msg.InstanceUid) != uidSize && !newID {
 		return badUID(msg.InstanceUid)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	p := s.peer(name)
-	if p.current != ss {
-		return nil // a last message on a connection that was replaced
-	}
-	if ss != nil {
-		ss.ready = true
-	}
 	now := s.now()
-	full := p.hear(msg)
+	full, asked := p.hear(msg, now)
 	s.store.Update(name, func(a *agents.Agent) {
-		before := a.Reported
-		apply(a, msg, full, ss == nil, now)
-		if before == p.sent && a.Reported != before {
-			p.sent = "" // it had the last offer, and went away from it
+		before, sure := a.Reported, !a.Unsure
+		a.LastContact = now
+		a.Polls = polls && msg.AgentDisconnect == nil
+		a.Incomplete = p.needFull
+		apply(a, msg, full, asked)
+		if sure && before != "" && before == p.sent && a.Reported != before {
+			p.leaves(before)
 		}
 	})
 	if msg.AgentDisconnect != nil {
@@ -298,31 +339,36 @@ func (s *Server) receive(name string, ss *session, msg *protobufs.AgentToServer)
 		p.instance = string(uid) // the next message comes with it, and is not from an unknown one
 		answer.AgentIdentification = &protobufs.AgentIdentification{NewInstanceUid: uid}
 	}
-	if p.ask(now) {
-		answer.Flags = uint64(protobufs.ServerToAgentFlags_ServerToAgentFlags_ReportFullState)
-	}
 	return answer
 }
 
-// offer returns a message with the config for the agent, or nil when there is nothing to offer.
-func (s *Server) offer(name string, ss *session) *protobufs.ServerToAgent {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// news puts in what the agent must hear now: the question for its full state, and its config. It
+// returns how long to wait and look again; 0 is for a change only. The caller has mu.
+func (s *Server) news(name string, msg *protobufs.ServerToAgent) (wait time.Duration) {
 	p := s.peer(name)
-	if p.current != ss || ss != nil && !ss.ready {
-		return nil
-	}
 	now := s.now()
 	agent, config := s.store.Get(name)
-	if !p.due(agent, config, now) {
-		return nil
+	if config == nil {
+		config = &render.Config{}
 	}
-	p.sent, p.sentAt = config.Hash, now
-	s.store.Update(name, func(a *agents.Agent) { a.Offered = config.Hash })
-	s.Offers.Add(1)
-	return &protobufs.ServerToAgent{
-		InstanceUid: []byte(p.instance), Capabilities: capabilities, RemoteConfig: remoteConfig(config),
+	if len(msg.InstanceUid) == 0 {
+		msg.InstanceUid = []byte(p.instance)
 	}
+	msg.Capabilities = capabilities
+	if p.ask(&agent, now) {
+		msg.Flags = uint64(protobufs.ServerToAgentFlags_ServerToAgentFlags_ReportFullState)
+	}
+	if config.Hash == "" {
+		return 0
+	}
+	offer, wait := p.due(&agent, now)
+	if offer {
+		p.offered(config.Hash, now)
+		s.store.Update(name, func(a *agents.Agent) { a.SetOffered(now) })
+		s.Offers.Add(1)
+		msg.RemoteConfig = remoteConfig(config)
+	}
+	return wait
 }
 
 // Push looks at each connected agent again, after a new revision.
@@ -339,7 +385,12 @@ func (s *Server) Push() {
 // Drop closes the connections of agents whose token is not valid any more.
 func (s *Server) Drop(names []string) {
 	for _, name := range names {
-		s.closeWebSocket(name)
+		s.mu.Lock()
+		before := s.letGo(name)
+		s.mu.Unlock()
+		if before != nil {
+			_ = before.conn.Disconnect()
+		}
 	}
 }
 

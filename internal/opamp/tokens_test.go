@@ -116,7 +116,7 @@ func TestBadTokens(t *testing.T) {
 			writeToken(t, dir, "a", tt.a)
 			if name == "not a file at a" {
 				os.Remove(filepath.Join(dir, "a"))
-				os.Mkdir(filepath.Join(dir, "a"), 0o700)
+				_ = os.Mkdir(filepath.Join(dir, "a"), 0o700)
 			}
 			tokens.Reload()
 			if !strings.Contains(log.String(), tt.want) || !strings.Contains(log.String(), "agent=a") {

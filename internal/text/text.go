@@ -20,11 +20,16 @@ func Clean(s string, max int) string {
 
 // Cut shortens a text to max characters. The last one is then "…".
 func Cut(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
+	count, end := 0, 0
+	for i := range s {
+		if count == max {
+			return s[:end] + "…"
+		}
+		if count++; count == max {
+			end = i
+		}
 	}
-	return string(runes[:max-1]) + "…"
+	return s
 }
 
 // Short is the start of a commit or a hash.

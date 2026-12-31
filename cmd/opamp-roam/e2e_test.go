@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -405,8 +406,10 @@ func certificate(t *testing.T, dir string) (*config.TLS, *x509.CertPool) {
 	keyBytes, _ := x509.MarshalPKCS8PrivateKey(key)
 	files := &config.TLS{CertFile: filepath.Join(dir, "cert.pem"), KeyFile: filepath.Join(dir, "key.pem")}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
-	os.WriteFile(files.CertFile, certPEM, 0o600)
-	os.WriteFile(files.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes}), 0o600)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
+	if err := errors.Join(os.WriteFile(files.CertFile, certPEM, 0o600), os.WriteFile(files.KeyFile, keyPEM, 0o600)); err != nil {
+		t.Fatal(err)
+	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(certPEM)
 	return files, pool
@@ -436,11 +439,15 @@ func TestStatusCommand(t *testing.T) {
 	s.start()
 	s.waitFor(agents.Waiting, commit)
 	var out, errOut bytes.Buffer
-	if code := run(t.Context(), []string{"status", "--url", s.statusURL}, &out, &errOut); code != 0 {
-		t.Fatalf("exit code %d: %s", code, &errOut)
-	}
-	if !strings.Contains(out.String(), "phone-a  waiting  no") || !strings.Contains(out.String(), commit[:12]) {
-		t.Errorf("output:\n%s", &out)
+	address := strings.TrimSuffix(s.statusURL, "/status")
+	for _, url := range []string{address, address + "/", s.statusURL} {
+		out.Reset()
+		if code := run(t.Context(), []string{"status", "--url", url}, &out, &errOut); code != 0 {
+			t.Fatalf("%s: exit code %d: %s", url, code, &errOut)
+		}
+		if !strings.Contains(out.String(), "phone-a  waiting  no") || !strings.Contains(out.String(), commit[:12]) {
+			t.Errorf("%s: output:\n%s", url, &out)
+		}
 	}
 	s.stop()
 	if code := run(t.Context(), []string{"status", "--url", s.statusURL}, &out, &errOut); code != 1 {

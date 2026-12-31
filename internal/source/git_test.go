@@ -2,14 +2,17 @@ package source
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,7 +86,7 @@ func TestGitRefusesAWrongTree(t *testing.T) {
 	}{
 		{"symlink", func(r *gittest.Repo) {
 			r.Git("config", "core.symlinks", "true")
-			os.Symlink("/etc/passwd", filepath.Join(r.Dir, "configs", "link"))
+			_ = os.Symlink("/etc/passwd", filepath.Join(r.Dir, "configs", "link"))
 		}, `"link" is a symlink`},
 		{"submodule", func(r *gittest.Repo) {
 			r.Git("update-index", "--add", "--cacheinfo", "160000,"+r.Git("rev-parse", "HEAD")+",configs/sub")
@@ -121,6 +124,29 @@ func TestGitRefusesAWrongTree(t *testing.T) {
 	}
 }
 
+// A few objects can stand for very many files: each level has the level below 10 times.
+func TestGitTreeWithVeryManyFiles(t *testing.T) {
+	repo := gittest.New(t)
+	repo.Commit(map[string]string{"x": "x"})
+	level := "100644 blob " + repo.Git("rev-parse", "HEAD:x")
+	for range 7 {
+		var tree strings.Builder
+		for i := range 10 {
+			fmt.Fprintf(&tree, "%s\tf%d\n", level, i)
+		}
+		repo.Write(map[string][]byte{".git/tree": []byte(tree.String())})
+		level = "040000 tree " + repo.Git("-c", "alias.make=!git mktree < .git/tree", "make")
+	}
+	repo.Write(map[string][]byte{".git/tree": []byte(level + "\tconfigs\n")})
+	commit := repo.Git("commit-tree", "-m", "many", repo.Git("-c", "alias.make=!git mktree < .git/tree", "make"))
+	repo.Git("update-ref", "refs/heads/main", commit)
+	_, err := follow(t, repo.URL()).Fetch(t.Context(), "")
+	var bad *BadRevisionError
+	if !errors.As(err, &bad) || bad.Revision != commit || !strings.Contains(err.Error(), "more than 10000 files") {
+		t.Errorf("error %v", err)
+	}
+}
+
 func TestGitRepairsItsCache(t *testing.T) {
 	repo := gittest.New(t)
 	repo.Commit(map[string]string{"configs/a": "1"})
@@ -133,6 +159,81 @@ func TestGitRepairsItsCache(t *testing.T) {
 		t.Fatal("the cache should be broken")
 	}
 	mustFetch(t, g, "")
+}
+
+func random(size int) []byte {
+	data := make([]byte, size)
+	_, _ = rand.Read(data)
+	return data
+}
+
+// Files that are not in the followed folder come too, and the ones of old commits stay.
+func TestGitCacheStaysSmall(t *testing.T) {
+	repo := gittest.New(t)
+	g := follow(t, repo.URL())
+	g.maxCache = 1 << 20
+	seen := ""
+	for i := range 6 {
+		repo.Write(map[string][]byte{"other": random(600 << 10), "configs/a": {byte('0' + i)}})
+		repo.CommitAll()
+		snap := mustFetch(t, g, seen)
+		if snap == nil || string(snap.Files["a"]) != strconv.Itoa(i) {
+			t.Fatalf("commit %d: %+v", i, snap)
+		}
+		seen = snap.Revision
+		if size := dirSize(g.repo); size > 2*g.maxCache {
+			t.Errorf("commit %d: the cache has %d bytes", i, size)
+		}
+	}
+}
+
+func TestGitFetchThatIsTooBig(t *testing.T) {
+	repo := gittest.New(t)
+	good := repo.Commit(map[string]string{"configs/a": "1"})
+	g := follow(t, repo.URL())
+	g.maxCache = 1 << 20
+	mustFetch(t, g, "")
+	repo.Write(map[string][]byte{"other": random(2 << 20)})
+	repo.CommitAll()
+	if _, err := g.Fetch(t.Context(), good); !errors.Is(err, errTooMuch) {
+		t.Errorf("error %v", err)
+	}
+	if size := dirSize(g.repo); size != 0 {
+		t.Errorf("%d bytes stay on the disk", size)
+	}
+	repo.Write(map[string][]byte{"other": nil, "configs/a": []byte("2")})
+	repo.CommitAll()
+	if snap := mustFetch(t, g, good); string(snap.Files["a"]) != "2" {
+		t.Errorf("after the big file is gone: %+v", snap)
+	}
+}
+
+// slowly sends an answer in small parts, and counts them.
+type slowly struct {
+	http.ResponseWriter
+	sent *atomic.Int64
+}
+
+func (s slowly) Write(p []byte) (int, error) {
+	time.Sleep(20 * time.Millisecond)
+	s.sent.Add(int64(len(p)))
+	return s.ResponseWriter.Write(p)
+}
+
+func TestGitFetchIsStoppedOnItsWay(t *testing.T) {
+	repo := gittest.New(t)
+	repo.Write(map[string][]byte{"other": random(16 << 20), "configs/a": {}})
+	repo.CommitAll()
+	var sent atomic.Int64
+	url := httpsRepo(t, repo, func(*http.Request) bool { return true }, func(w http.ResponseWriter) http.ResponseWriter { return slowly{w, &sent} })
+	g := follow(t, url)
+	g.maxCache = 1 << 20
+	if _, err := g.Fetch(t.Context(), ""); !errors.Is(err, errTooMuch) {
+		t.Errorf("error %v", err)
+	}
+	if n := sent.Load(); n > 12<<20 {
+		t.Errorf("%d bytes were sent", n)
+	}
 }
 
 func TestGitErrors(t *testing.T) {
@@ -157,7 +258,10 @@ func TestGitReadsNoConfigOfTheUser(t *testing.T) {
 	repo := gittest.New(t)
 	repo.Commit(map[string]string{"configs/a": "1"})
 	home := t.TempDir()
-	os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[url \"file:///nowhere\"]\n\tinsteadOf = file://\n"), 0o600)
+	config := []byte("[url \"file:///nowhere\"]\n\tinsteadOf = file://\n")
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), config, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("GIT_CONFIG_PARAMETERS", "'url.file:///nowhere.insteadof'='file://'")
 	mustFetch(t, follow(t, repo.URL()), "")
@@ -166,7 +270,7 @@ func TestGitReadsNoConfigOfTheUser(t *testing.T) {
 const testToken = "test-token-SECRET-0123456789"
 
 // httpsRepo serves a repo with the real server part of git, behind a login.
-func httpsRepo(t *testing.T, repo *gittest.Repo, login func(r *http.Request) bool) string {
+func httpsRepo(t *testing.T, repo *gittest.Repo, login func(r *http.Request) bool, wrap ...func(http.ResponseWriter) http.ResponseWriter) string {
 	t.Helper()
 	execPath, err := exec.Command("git", "--exec-path").Output()
 	backend := filepath.Join(strings.TrimSpace(string(execPath)), "git-http-backend")
@@ -180,6 +284,9 @@ func httpsRepo(t *testing.T, repo *gittest.Repo, login func(r *http.Request) boo
 			w.Header().Set("WWW-Authenticate", "Basic")
 			w.WriteHeader(http.StatusUnauthorized)
 			return
+		}
+		for _, wrapped := range wrap {
+			w = wrapped(w)
 		}
 		handler.ServeHTTP(w, r)
 	}))
@@ -298,7 +405,8 @@ func TestEnvironment(t *testing.T) {
 	g := NewGit(config.Git{URL: "ssh://git@example.com/a.git", Branch: "main", KeyFile: "/k", KnownHostsFile: "/h"}, "/state")
 	env := strings.Join(g.env(""), "\n")
 	for _, want := range []string{"-i /k", "UserKnownHostsFile=/h", "StrictHostKeyChecking=yes", "BatchMode=yes", "GIT_ALLOW_PROTOCOL=ssh",
-		"HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"} {
+		"HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
+		"=fetch.unpackLimit\n", "=core.bigFileThreshold\n"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("%q is missing in %s", want, env)
 		}

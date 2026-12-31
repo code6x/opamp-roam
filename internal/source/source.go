@@ -3,16 +3,15 @@ package source
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"regexp"
 )
 
-// Limits for what a revision may hold.
+// Limits for what a revision may hold. They are low because a parsed file needs much more memory.
 const (
-	maxFile  = 1 << 20
-	maxTotal = 64 << 20
+	maxFile  = 256 << 10
+	maxTotal = 4 << 20
 	maxFiles = 10000
 )
 
@@ -61,7 +60,7 @@ func (b *budget) add(path string, mode fs.FileMode, size int64) error {
 	case b.files > maxFiles:
 		return fmt.Errorf("more than %d files", maxFiles)
 	case b.bytes > maxTotal:
-		return errors.New("all files together are too big")
+		return fmt.Errorf("all files together are over the limit of %d bytes", maxTotal)
 	}
 	return nil
 }

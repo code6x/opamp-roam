@@ -76,6 +76,14 @@ func TestHandler(t *testing.T) {
 	}
 }
 
+func TestHealthOfAnIncompleteState(t *testing.T) {
+	yes := true
+	agent := agents.Agent{Name: "phone-a", State: agents.Applied, Healthy: &yes, Health: "ok", Incomplete: true}
+	if a := NewAgent(&agent, "android", now); a.Healthy != nil || !strings.Contains(a.Health, "not known") {
+		t.Errorf("%+v", a)
+	}
+}
+
 func TestTable(t *testing.T) {
 	var b strings.Builder
 	if err := Table(&b, view(), now); err != nil {

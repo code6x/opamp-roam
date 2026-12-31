@@ -46,7 +46,7 @@ func TestFolderThatChanges(t *testing.T) {
 	f := &Folder{dir: dir, pause: 300 * time.Millisecond}
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		os.WriteFile(filepath.Join(dir, "a"), []byte("2"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "a"), []byte("2"), 0o644)
 	}()
 	if snap, err := f.Fetch(t.Context(), ""); err == nil || !strings.Contains(err.Error(), "changing") {
 		t.Errorf("snapshot %+v, error %v", snap, err)
@@ -82,9 +82,19 @@ func TestBudget(t *testing.T) {
 	if err := b.add("a", 0, 1); err == nil {
 		t.Error("too many files must be an error")
 	}
-	b = budget{bytes: maxTotal}
+	// The limits are part of the design: the memory that a commit can use follows from them.
+	b = budget{bytes: 4<<20 - 1}
+	if err := b.add("a", 0, 1); err != nil {
+		t.Error(err)
+	}
 	if err := b.add("a", 0, 1); err == nil {
 		t.Error("too many bytes must be an error")
+	}
+	if err := new(budget).add("a", 0, 256<<10); err != nil {
+		t.Error(err)
+	}
+	if err := new(budget).add("a", 0, 256<<10+1); err == nil {
+		t.Error("a file that is too big must be an error")
 	}
 	for _, path := range []string{"", "/a", "a/", "a//b", "../a", "a/../b", "a/./b", "-a", "a/-b", ".git/x", "a\\b", "a\x00", strings.Repeat("a", 501)} {
 		if err := new(budget).add(path, 0, 0); err == nil {

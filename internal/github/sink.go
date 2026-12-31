@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -37,6 +39,7 @@ type Sink struct {
 	log    *slog.Logger
 	posted posted
 
+	first   string        // the agent that the next round begins with
 	between time.Duration // two writes
 	pause   time.Duration // after the last error
 
@@ -82,65 +85,144 @@ func (s *Sink) Run(ctx context.Context) {
 	}
 }
 
-// catchUp posts all that is missing. It stops at an error that is not about one agent only.
+// catchUp posts all that is missing. In a round each agent gets one write at most, so an agent that
+// changes all the time cannot hold up the others. It stops at an error that is not about one agent only.
 func (s *Sink) catchUp(ctx context.Context) error {
-	for _, agent := range s.store.List() {
-		rec := s.posted.Agents[agent.Name]
-		if rec == nil {
-			rec = &record{}
-			s.posted.Agents[agent.Name] = rec
-		}
-		for more := true; more; {
-			var err error
-			if more, err = s.step(ctx, agent.Name, rec); err != nil {
-				if err = s.onlyThisAgent(agent.Name, rec, err); err != nil {
-					return err
-				}
-				break
+	for again := true; again; {
+		again = false
+		names := s.names()
+		for i, name := range names {
+			more, err := s.step(ctx, name)
+			if err != nil {
+				s.first = names[(i+1)%len(names)] // the error may come only with this one
+				return err
+			}
+			if more {
+				again = true
+				s.worked()
+				sleep(ctx, s.between)
 			}
 		}
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.worked() // an error of before does not count when nothing is missing
+	return nil
 }
 
-// step does one thing for an agent, and tells if there may be more.
-func (s *Sink) step(ctx context.Context, name string, rec *record) (more bool, err error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
+// names has the agents of now, and those of before that are still on GitHub.
+func (s *Sink) names() []string {
+	var names []string
+	for _, agent := range s.store.List() {
+		names = append(names, agent.Name)
+		if s.posted.Agents[agent.Name] == nil {
+			s.posted.Agents[agent.Name] = &record{}
+		}
 	}
-	agent, _ := s.store.Get(name) // what is true now, not when the round began
-	now := time.Now()
-	do, state, about := next(*rec, &agent, now)
-	if do == forget {
-		*rec = record{Config: agent.Wanted}
+	names = slices.AppendSeq(names, maps.Keys(s.posted.Agents))
+	slices.Sort(names)
+	names = slices.Compact(names)
+	first, _ := slices.BinarySearch(names, s.first)
+	return append(names[first:], names[:first]...)
+}
+
+// step does what is needed for an agent, until one write or until nothing is missing. An error that is
+// about this agent only is kept in its record, and there may be more to do then.
+func (s *Sink) step(ctx context.Context, name string) (more bool, err error) {
+	rec := s.posted.Agents[name]
+	for ctx.Err() == nil {
+		if rec.Unclear {
+			if time.Now().Before(rec.retryAt) {
+				return false, nil
+			}
+			if err := s.look(ctx, name, rec); err != nil {
+				return true, s.onlyThisAgent(name, rec, err)
+			}
+		}
+		agent := s.agent(name) // what is true now, not when the round began
+		now := time.Now()
+		do, state, about := next(*rec, agent, now)
+		switch {
+		case do == forget && agent == nil:
+			delete(s.posted.Agents, name)
+			s.save()
+			return false, nil
+		case do == forget:
+			*rec = record{Config: agent.Wanted}
+			continue
+		case do == nothing || now.Before(rec.retryAt):
+			return false, nil
+		case do == create:
+			err = s.create(ctx, name, rec)
+		default:
+			err = s.write(rec, func() error { return s.client.post(ctx, rec.ID, state, about) })
+			if err == nil {
+				rec.State = state
+			}
+		}
+		if err != nil {
+			return true, s.onlyThisAgent(name, rec, err)
+		}
+		s.save()
 		return true, nil
 	}
-	if do == nothing || now.Before(rec.retryAt) {
-		return false, nil
+	return false, ctx.Err()
+}
+
+func (s *Sink) agent(name string) *agents.Agent {
+	for _, agent := range s.store.List() {
+		if agent.Name == name {
+			return &agent
+		}
 	}
-	if do == create {
-		err = s.create(ctx, name, rec)
-	} else if err = s.client.post(ctx, rec.ID, state, about); err == nil {
-		rec.State = state
-	}
-	if err != nil {
-		return false, err
-	}
-	s.worked()
+	return nil
+}
+
+func (s *Sink) save() {
 	if err := statefile.Save(s.dir, postedFile, s.posted); err != nil {
 		s.log.Error("what is posted to GitHub is not saved", "error", err)
 	}
-	sleep(ctx, s.between)
-	return true, nil
+}
+
+// look reads what GitHub has, after a write without a clear answer.
+func (s *Sink) look(ctx context.Context, name string, rec *record) (err error) {
+	if rec.ID == 0 {
+		rec.ID, rec.State, err = s.client.find(ctx, name, rec.Config)
+	} else {
+		rec.State, err = s.client.state(ctx, rec.ID)
+	}
+	if err == nil {
+		rec.Unclear = false
+	}
+	return err
+}
+
+// write marks the record before a write. The mark goes away when GitHub says yes or no.
+func (s *Sink) write(rec *record, do func() error) error {
+	rec.Unclear = true
+	s.save()
+	err := do()
+	rec.Unclear = !isAnswer(err)
+	return err
+}
+
+// isAnswer is false when it is not known what GitHub did.
+func isAnswer(err error) bool {
+	var answer *apiError
+	return err == nil || errors.As(err, &answer) && answer.status < 500
 }
 
 func (s *Sink) create(ctx context.Context, name string, rec *record) error {
 	id, state, err := s.client.find(ctx, name, rec.Config)
-	if err == nil && id == 0 {
-		id, err = s.client.create(ctx, name, rec.Config)
-	}
 	if err != nil {
 		return err
+	}
+	if id == 0 {
+		err = s.write(rec, func() error { id, err = s.client.create(ctx, name, rec.Config); return err })
+		if err != nil {
+			return err
+		}
 	}
 	rec.ID, rec.State = id, state
 	return nil
@@ -152,15 +234,21 @@ func (s *Sink) onlyThisAgent(name string, rec *record, err error) error {
 	if !errors.As(err, &answer) {
 		return err
 	}
-	switch {
-	case answer.status == http.StatusNotFound && rec.ID != 0:
-		// Somebody deleted the deployment: make a new one, but not at once.
-		rec.ID, rec.State = 0, ""
-		rec.retryAt = time.Now().Add(firstPause)
-	case answer.status == http.StatusUnprocessableEntity || answer.status == http.StatusConflict:
-		rec.retryAt = time.Now().Add(agentPause)
-	default:
+	gone := answer.status == http.StatusNotFound && rec.ID != 0
+	refused := answer.status == http.StatusUnprocessableEntity || answer.status == http.StatusConflict
+	if !gone && !refused {
 		return err
+	}
+	agent := s.agent(name)
+	switch {
+	case agent == nil || rec.Config != agent.Wanted:
+		// It is about a deployment of before: nothing depends on it any more.
+		*rec = record{}
+	case gone:
+		// Somebody deleted the deployment: make a new one, but not at once.
+		*rec = record{Config: rec.Config, retryAt: time.Now().Add(firstPause)}
+	default:
+		rec.retryAt = time.Now().Add(agentPause)
 	}
 	s.log.Error("GitHub refuses the deployment of the agent", "agent", name, "error", err)
 	return nil

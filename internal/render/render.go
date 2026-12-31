@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -37,58 +36,57 @@ type Config struct {
 // Render checks all files and makes the config of each agent of the server config. The files are named
 // by their path in the followed folder. After an error nothing may be used.
 func Render(cfg *config.Config, files map[string][]byte) (map[string]*Config, error) {
-	docs, err := readLayers(cfg, files)
-	if err != nil {
+	if err := checkLayers(cfg, files); err != nil {
 		return nil, err
 	}
 	configs := make(map[string]*Config, len(cfg.Agents))
-	var errs []error
+	var errs problems
 	for _, name := range slices.Sorted(maps.Keys(cfg.Agents)) {
-		configs[name], err = renderAgent(cfg, docs, name)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("agent %s: %w", name, err))
+		var err error
+		if configs[name], err = renderAgent(cfg, files, name); err != nil {
+			errs.add(func() error { return fmt.Errorf("agent %s: %w", name, err) })
 		}
 	}
-	if err := errors.Join(firsts(errs)...); err != nil {
+	if err := errs.err(); err != nil {
 		return nil, err
 	}
 	return configs, nil
 }
 
-// readLayers checks each file alone: its place, its syntax and what it sets.
-func readLayers(cfg *config.Config, files map[string][]byte) (map[string]*document, error) {
+// checkLayers checks each file alone: its place, its syntax and what it sets. A parsed file needs much
+// more memory than its text (YAML: about 170 times), so it is not kept.
+func checkLayers(cfg *config.Config, files map[string][]byte) error {
 	place := newLayout(cfg)
-	docs := make(map[string]*document, len(files))
-	var errs []error
+	var errs problems
 	for _, path := range slices.Sorted(maps.Keys(files)) {
 		file, err := place.find(path)
 		if err == nil && file != nil {
-			docs[path], err = readLayer(*file, files[path])
+			err = checkLayer(*file, files[path])
 		}
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%q: %w", path, err))
+			errs.add(func() error { return fmt.Errorf("%.*q: %w", maxShownText, path, err) })
 		}
 	}
-	return docs, errors.Join(firsts(errs)...)
+	return errs.err()
 }
 
-func readLayer(file config.File, raw []byte) (*document, error) {
+func checkLayer(file config.File, raw []byte) error {
 	doc, err := parse(file.Format(), raw)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return doc, doc.checkAllowed(file.Allow)
+	return doc.checkAllowed(file.Allow)
 }
 
-func renderAgent(cfg *config.Config, docs map[string]*document, name string) (*Config, error) {
+func renderAgent(cfg *config.Config, files map[string][]byte, name string) (*Config, error) {
 	agent := cfg.Agents[name]
 	result := &Config{}
 	size := 0
 	for _, file := range cfg.Profiles[agent.Profile].Files {
-		var layers []*document
+		var layers [][]byte
 		for _, folder := range layerFolders(name, agent) {
-			if doc, ok := docs[folder+"/"+file.File]; ok {
-				layers = append(layers, doc)
+			if raw, ok := files[folder+"/"+file.File]; ok {
+				layers = append(layers, raw)
 			}
 		}
 		if len(layers) == 0 {
@@ -109,28 +107,40 @@ func renderAgent(cfg *config.Config, docs map[string]*document, name string) (*C
 	return result, nil
 }
 
-func renderFile(file config.File, layers []*document) ([]byte, error) {
-	doc := layers[len(layers)-1]
-	if file.Merge && len(layers) > 1 {
+// renderFile makes one file from its layers, which are checked already.
+func renderFile(file config.File, layers [][]byte) ([]byte, error) {
+	if !file.Merge {
+		layers = layers[len(layers)-1:]
+	}
+	if len(layers) == 1 && file.Format() != config.JSON {
+		return layers[0], nil // byte for byte
+	}
+	var doc *document
+	for _, raw := range layers {
+		layer, err := parse(file.Format(), raw)
+		if err != nil {
+			return nil, err
+		}
 		if file.Format() == config.YAML {
-			for _, layer := range layers {
-				if err := checkPlain(layer.yaml); err != nil {
-					return nil, fmt.Errorf("more than one layer has this file: %w", err)
-				}
+			if err := checkPlain(layer.yaml); err != nil {
+				return nil, fmt.Errorf("more than one layer has this file: %w", err)
 			}
 		}
-		doc = merge(layers)
+		if doc == nil {
+			doc = layer
+		} else {
+			doc = doc.merge(layer)
+		}
+		if doc.yaml != nil && textSize(doc.yaml) > maxConfig { // before it is written and read again
+			return nil, fmt.Errorf("the merged file is over the limit of %d bytes", maxConfig)
+		}
 	}
 	body, err := doc.write()
 	if err != nil {
 		return nil, err
 	}
-	if file.Format() == config.Opaque {
-		return body, nil
-	}
 	// The agent gets this text, so this text is checked, not what it was made from.
-	_, err = readLayer(file, body)
-	return body, err
+	return body, checkLayer(file, body)
 }
 
 func fingerprint(files []File) string {

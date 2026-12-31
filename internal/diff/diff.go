@@ -2,7 +2,11 @@
 package diff
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
+	"hash"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -12,7 +16,10 @@ import (
 )
 
 const (
-	maxLine = 300
+	// maxLines is how many lines of one agent are shown. The others are counted.
+	maxLines = 200
+	// maxText is how many characters of a value are shown.
+	maxText = 300
 	// maxComment is under the limit of 65536 characters for a comment on GitHub.
 	maxComment = 60000
 )
@@ -23,55 +30,109 @@ type Change struct {
 	Lines  []string
 }
 
+// report collects the lines of one agent. The hash is made of all changes, also of what is not shown,
+// so that two agents are put together only when they have the same change.
+type report struct {
+	lines []string
+	more  int
+	all   hash.Hash
+}
+
+func (r *report) say(line string) {
+	r.sum(line)
+	r.show(func() string { return line })
+}
+
+// value adds a value with its path. sign is "- " or "+ ".
+func (r *report) value(sign string, v render.Value) {
+	r.sum(append([]string{sign, v.Text}, v.Path...)...)
+	r.show(func() string {
+		line := sign
+		if len(v.Path) > 0 {
+			line += render.PathText(v.Path) + ": "
+		}
+		return line + text.Cut(v.Text, maxText)
+	})
+}
+
+func (r *report) show(line func() string) {
+	if len(r.lines) == maxLines {
+		r.more++
+		return
+	}
+	r.lines = append(r.lines, line())
+}
+
+func (r *report) sum(parts ...string) { writeParts(r.all, parts) }
+
+func writeParts(h hash.Hash, parts []string) {
+	fmt.Fprintf(h, "%d ", len(parts))
+	for _, part := range parts {
+		fmt.Fprintf(h, "%d ", len(part))
+		_, _ = io.WriteString(h, part)
+	}
+}
+
 // Compare finds the changes. Agents without a change are left out.
 func Compare(before, after map[string]*render.Config) []Change {
 	var changes []Change
-	byText := map[string]int{}
+	same := map[string]int{}
 	names := map[string]*render.Config{}
 	maps.Copy(names, before)
 	maps.Copy(names, after)
 	for _, name := range slices.Sorted(maps.Keys(names)) {
-		lines := compareAgent(before[name], after[name])
-		if len(lines) == 0 {
+		r := &report{all: sha256.New()}
+		compareAgent(r, before[name], after[name])
+		if len(r.lines) == 0 {
 			continue
 		}
-		key := strings.Join(lines, "\n")
-		i, ok := byText[key]
+		key := string(r.all.Sum(nil))
+		i, ok := same[key]
 		if !ok {
 			i = len(changes)
-			byText[key] = i
-			changes = append(changes, Change{Lines: lines})
+			same[key] = i
+			if r.more > 0 {
+				r.lines = append(r.lines, fmt.Sprintf("  … and %d more lines", r.more))
+			}
+			changes = append(changes, Change{Lines: r.lines})
 		}
 		changes[i].Agents = append(changes[i].Agents, name)
 	}
 	return changes
 }
 
-func compareAgent(before, after *render.Config) []string {
+func compareAgent(r *report, before, after *render.Config) {
 	switch {
 	case after == nil:
-		return []string{"- the agent is not in the server config any more"}
+		r.say("- the agent is not in the server config any more")
+		return
 	case before == nil && len(after.Files) == 0:
-		return []string{"+ new agent, without a config"}
+		r.say("+ new agent, without a config")
+		return
 	case before == nil:
 		before = &render.Config{}
 	case before.Hash == after.Hash:
-		return nil
+		return
 	case len(after.Files) == 0:
-		return []string{"- no file any more: the agent keeps the config that it has"}
+		r.say("- no file any more: the agent keeps the config that it has")
+		return
 	}
 	old, now := byKey(before), byKey(after)
 	keys := maps.Clone(old)
 	maps.Copy(keys, now)
-	var lines []string
 	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		changed := compareFile(old[key], now[key])
-		if len(keys) > 1 && len(changed) > 0 {
-			lines = append(lines, fmt.Sprintf("  file %q", key))
+		if sameFile(old[key], now[key]) {
+			continue
 		}
-		lines = append(lines, changed...)
+		if len(keys) > 1 {
+			r.say(fmt.Sprintf("  file %q", key))
+		}
+		compareFile(r, old[key], now[key])
 	}
-	return lines
+}
+
+func sameFile(a, b *render.File) bool {
+	return a != nil && b != nil && a.Type == b.Type && bytes.Equal(a.Body, b.Body)
 }
 
 func byKey(config *render.Config) map[string]*render.File {
@@ -82,78 +143,74 @@ func byKey(config *render.Config) map[string]*render.File {
 	return files
 }
 
-func compareFile(before, after *render.File) []string {
+func compareFile(r *report, before, after *render.File) {
 	old, oldOK := values(before)
 	now, nowOK := values(after)
 	if !oldOK || !nowOK {
-		return compareBytes(before, after)
+		compareBytes(r, before, after)
+		return
 	}
-	var lines []string
+	lines := len(r.lines) + r.more
 	if before != nil && after != nil && before.Type != after.Type {
-		lines = append(lines, "- type "+before.Type, "+ type "+after.Type)
+		r.say("- type " + before.Type)
+		r.say("+ type " + after.Type)
 	}
-	oldText, newText := byPath(old), byPath(now)
+	was, is := byPath(old), byPath(now)
 	for _, v := range old {
-		next, stays := newText[v.path]
-		if stays && next == v.text {
+		next, stays := is[pathID(v)]
+		if stays && now[next].Text == v.Text {
 			continue
 		}
-		lines = append(lines, "- "+v.String())
+		r.value("- ", v)
 		if stays {
-			lines = append(lines, "+ "+value{v.path, next}.String())
+			r.value("+ ", now[next])
 		}
 	}
 	for _, v := range now {
-		if _, was := oldText[v.path]; !was {
-			lines = append(lines, "+ "+v.String())
+		if _, ok := was[pathID(v)]; !ok {
+			r.value("+ ", v)
 		}
 	}
-	if len(lines) == 0 && before != nil && after != nil && string(before.Body) != string(after.Body) {
-		lines = append(lines, "  only comments, order or style changed: the agent gets the file again")
+	if len(r.lines)+r.more == lines {
+		r.say("  only comments, order or style changed: the agent gets the file again")
 	}
-	return lines
 }
 
-func compareBytes(before, after *render.File) []string {
-	switch {
-	case before == nil:
-		return []string{fmt.Sprintf("+ new file with %d bytes", len(after.Body))}
-	case after == nil:
-		return []string{"- the file is not sent any more"}
-	case before.Type != after.Type || string(before.Body) != string(after.Body):
-		return []string{fmt.Sprintf("- %s, %d bytes", before.Type, len(before.Body)), fmt.Sprintf("+ %s, %d bytes", after.Type, len(after.Body))}
+func compareBytes(r *report, before, after *render.File) {
+	if before == nil {
+		r.say(fmt.Sprintf("+ new file with %d bytes", len(after.Body)))
+		return
 	}
-	return nil
-}
-
-type value struct{ path, text string }
-
-func byPath(list []value) map[string]string {
-	texts := make(map[string]string, len(list))
-	for _, v := range list {
-		texts[v.path] = v.text
+	if after == nil {
+		r.say("- the file is not sent any more")
+		return
 	}
-	return texts
-}
-
-func (v value) String() string {
-	if v.path == "" {
-		return text.Cut(v.text, maxLine)
-	}
-	return text.Cut(v.path+": "+v.text, maxLine)
+	r.say(fmt.Sprintf("- %s, %d bytes", before.Type, len(before.Body)))
+	r.say(fmt.Sprintf("+ %s, %d bytes", after.Type, len(after.Body)))
 }
 
 // values is empty for a file that is not there.
-func values(file *render.File) ([]value, bool) {
+func values(file *render.File) ([]render.Value, bool) {
 	if file == nil {
 		return nil, true
 	}
-	list, ok := render.Values(*file)
-	out := make([]value, len(list))
+	return render.Values(*file)
+}
+
+// pathID stands for the path of a value: many long paths need much memory.
+func pathID(v render.Value) [sha256.Size]byte {
+	h := sha256.New()
+	writeParts(h, v.Path)
+	return [sha256.Size]byte(h.Sum(nil))
+}
+
+// byPath gives the place of each path in the list.
+func byPath(list []render.Value) map[[sha256.Size]byte]int {
+	places := make(map[[sha256.Size]byte]int, len(list))
 	for i, v := range list {
-		out[i] = value{render.PathText(v.Path), v.Text}
+		places[pathID(v)] = i
 	}
-	return out, ok
+	return places
 }
 
 // Text is for a terminal.

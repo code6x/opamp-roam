@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/code6x/opamp-roam/internal/config"
 )
@@ -140,7 +142,7 @@ func TestAllowList(t *testing.T) {
 		{"key with a dot", "c.json", `{"s.x.on": 1}`, `"s.x.on" is not allowed`},
 		{"root list", "c.json", `[1]`, "must hold an object"},
 		{"root null", "c.json", `null`, "must hold an object"},
-		{"yaml allowed", "c.yaml", "s:\n  x: {on: true}\n", ""},
+		{"yaml allowed", "c.yaml", "s:\n  x: {\"on\": true}\n", ""},
 		{"yaml empty root", "c.yaml", "{}\n", ""},
 		{"yaml comment only", "c.yaml", "# nothing\n", "empty"},
 		{"yaml root null", "c.yaml", "~\n", "must hold an object"},
@@ -149,6 +151,14 @@ func TestAllowList(t *testing.T) {
 		{"yaml alias", "c.yaml", "b: &x {evil: 1}\ns: *x\n", "anchors and aliases"},
 		{"yaml merge key", "c.yaml", "b: {<<: {evil: 1}}\n", "merge key"},
 		{"yaml number as key", "c.yaml", "b: {1: x}\n", "must be a text"},
+		{"yaml key that 1.1 reads as true", "c.yaml", "s: {x: {on: 1}}\n", `put "on" in quotes`},
+		{"collector: two keys in one", "c.json", `{"b": [{"x::y": 1}]}`, "`::` is not allowed"},
+		{"collector: file in a value", "c.json", `{"b": [{"x": "a ${file:/etc/hostname}"}]}`, "`${` is not allowed"},
+		{"yaml: two keys in one", "c.yaml", "b: [{'x::y': 1}]\n", "`::` is not allowed"},
+		{"yaml: file in a value", "c.yaml", "b: [{x: 'a ${file:/etc/hostname}'}]\n", "`${` is not allowed"},
+		{"yaml: file in a value with base64", "c.yaml", "b: !!binary JHtmaWxlOi9ldGMvaG9zdG5hbWV9\n", "`${` is not allowed"},
+		{"yaml: object with a tag", "c.yaml", "s: {x: !y {'on': 1}}\n", "s.x is not allowed"},
+		{"yaml: root with a tag", "c.yaml", "!y {b: 1}\n", "must hold an object"},
 		{"yaml line break of 1.1", "c.yaml", "b: 1 # x\u2028evil: 1\n", "U+2028"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -189,6 +199,13 @@ func TestLayerIsCheckedAlone(t *testing.T) {
 	}
 }
 
+// The word all has no such limits: a person can check the whole file.
+func TestAllowAllCanUseWhatACollectorReads(t *testing.T) {
+	mustRender(t, server(jsonFile(config.Allow{All: true}), yamlFile(config.Allow{All: true})), map[string]string{
+		"p/base/c.json": `{"a::b": "${env:X}"}`, "p/base/c.yaml": "on: ${env:X}\na::b: 1\n1: 1\n",
+	})
+}
+
 func TestMoreYAMLLayers(t *testing.T) {
 	cfg := server(yamlFile(config.Allow{All: true}))
 	for name, over := range map[string]string{
@@ -224,6 +241,82 @@ func TestAllErrorsAreShown(t *testing.T) {
 	}
 }
 
+// A small file can have very many wrong values below a long key.
+func TestErrorsNeedLittleMemory(t *testing.T) {
+	json, yaml := longKeys(230_000)
+	for name, body := range map[string][]byte{"p/base/c.json": json, "p/base/c.yaml": yaml} {
+		render := func(allowed config.Allow) (used int64, err error) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err = Render(server(jsonFile(allowed), yamlFile(allowed)), map[string][]byte{name: body})
+			runtime.ReadMemStats(&after)
+			return int64(after.TotalAlloc-before.TotalAlloc) >> 20, err
+		}
+		plain, err := render(config.Allow{All: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		used, err := render(allow("a"))
+		if used > plain+400 {
+			t.Errorf("%s: %d MiB for a file of %d bytes, and %d MiB without an error", name, used, len(body), plain)
+		}
+		if err == nil || len(err.Error()) > 10_000 || !strings.Contains(err.Error(), "more") {
+			t.Errorf("%s: error %.500v", name, err)
+		}
+	}
+}
+
+// longKeys makes an object with a long key that has very many small values.
+func longKeys(size int) (json, yaml []byte) {
+	key := strings.Repeat("\u202e", maxPath-6) // each is 6 characters in an error
+	json, yaml = fmt.Appendf(nil, `{"%s":{"x":0`, key), fmt.Appendf(nil, `%s: {x: 0`, key)
+	for i := 0; len(json) < size; i++ {
+		json = fmt.Appendf(json, `,"%x":0`, i)
+		yaml = fmt.Appendf(yaml, `,g%x: 0`, i)
+	}
+	return append(json, "}}"...), append(yaml, "}\n"...)
+}
+
+func TestLongTextsInErrorsAreCut(t *testing.T) {
+	long := strings.Repeat("я", 900)
+	cfg := server(jsonFile(allow("a")), yamlFile(allow("a")))
+	for _, files := range []map[string]string{
+		{"p/base/c.json": `{"` + long + `": 1}`},
+		{"p/base/c.json": `{"` + long + `": 1, "` + long + `": 1}`},
+		{"p/base/c.json": `{"a": "${` + strings.Repeat("x", 100_000) + `"}`},
+		{"p/base/c.yaml": "a: *" + strings.Repeat("x", 100_000) + "\n"},
+		{"p/base/c.yaml": long + ": 1\n" + long + ": 1\n"},
+		{"p/base/" + strings.Repeat("x", 100_000): ""},
+		{"p/groups/" + strings.Repeat("x", 100_000) + "/y": ""},
+		{"p/agents/" + strings.Repeat("x", 100_000) + "/y": ""},
+	} {
+		if _, err := Render(cfg, bytesOf(files)); err == nil || utf8.RuneCountInString(err.Error()) > 1000 {
+			t.Errorf("error of %d characters: %.200v", utf8.RuneCountInString(err.Error()), err)
+		}
+	}
+}
+
+func TestLongPath(t *testing.T) {
+	cfg := server(jsonFile(config.Allow{All: true}), yamlFile(config.Allow{All: true}))
+	half := strings.Repeat("я", maxPath/2)
+	for name, files := range map[string]map[string]string{
+		"json":           {"p/base/c.json": `{"` + half + `": [{"` + half + `%s": 1}]}`},
+		"yaml":           {"p/base/c.yaml": half + ": [{" + half + "%s: 1}]\n"},
+		"yaml, deep map": {"p/base/c.yaml": half + ":\n  " + half + "%s:\n    '': 1\n"},
+	} {
+		for more, ok := range map[string]bool{"": true, "x": false} {
+			changed := map[string]string{}
+			for path, body := range files {
+				changed[path] = strings.Replace(body, "%s", more, 1)
+			}
+			_, err := Render(cfg, bytesOf(changed))
+			if ok && err != nil || !ok && (err == nil || !strings.Contains(err.Error(), "more than 1000 characters")) {
+				t.Errorf("%s, %q: error %.300v", name, more, err)
+			}
+		}
+	}
+}
+
 func TestTooBigForOneMessage(t *testing.T) {
 	big := config.File{File: "big", Key: "big", Type: "text/plain", Allow: config.Allow{All: true}}
 	files := map[string][]byte{"p/base/big": make([]byte, maxConfig-1000)}
@@ -233,6 +326,26 @@ func TestTooBigForOneMessage(t *testing.T) {
 	files["p/base/big"] = make([]byte, maxConfig)
 	if _, err := Render(server(big), files); err == nil {
 		t.Error("a config over the limit of a message must be refused")
+	}
+}
+
+// A tree needs much memory, so a merge stops when the result is too big.
+func TestTooBigMerge(t *testing.T) {
+	cfg := server(yamlFile(config.Allow{All: true}))
+	agent := config.Agent{Profile: "p"}
+	files := map[string][]byte{}
+	for i := range 5 {
+		group := fmt.Sprintf("x%d", i)
+		agent.Groups = append(agent.Groups, group)
+		files["p/groups/"+group+"/c.yaml"] = []byte(group + ": " + strings.Repeat("x", 230_000) + "\n")
+	}
+	cfg.Agents["a"] = agent
+	if _, err := Render(cfg, files); err == nil || !strings.Contains(err.Error(), "the merged file is over the limit") {
+		t.Errorf("error %.300v", err)
+	}
+	delete(files, "p/groups/x0/c.yaml")
+	if _, err := Render(cfg, files); err != nil {
+		t.Errorf("under the limit: %.300v", err)
 	}
 }
 
@@ -287,7 +400,10 @@ func TestValues(t *testing.T) {
 		want              []string
 	}{
 		{"application/json", `{"b": {"c.d": "x", "e": [1, {"f": null}]}, "a": {}}`, []string{`a = {}`, `b."c.d" = "x"`, `b.e = [1,{"f":null}]`}},
-		{"text/yaml", "b: &x\n  c: 1\na: *x\nl: [1, a, {k: v}, ~]\nm: !x |\n  1\n  2\n", []string{"b.c = 1", "a = *x", `l = [1, "a", {"k": "v"}, null]`, `m = "1\n2\n"`}},
+		{"text/yaml", "b: &x\n  c: 1\na: *x\nl: [1, a, {k: v}, ~]\nm: !x |\n  1\n  2\n", []string{"b.c = 1", "a = *x", `l = [1, "a", {"k": "v"}, null]`, `m = !x "1\n2\n"`}},
+		{"text/yaml", "a: !!binary ZXZpbA==\nb: !!int \"2\\n- other: 1\"\nc: !!str 5\nd: !!null x\n", []string{`a = !!binary "ZXZpbA=="`, `b = !!int "2\n- other: 1"`, `c = "5"`, `d = !!null "x"`}},
+		{"text/yaml", "a: !x {b: 1}\nc: [!y [1], !!set {d}, 2001-01-01]\n\"\\u202e\": yes\n", []string{`a = !x {"b": 1}`, `c = [!y [1], !!set {"d": null}, 2001-01-01]`, `"\u202e" = "yes"`}},
+		{"application/json", "{\"a\": \"\u202eevil\u0085\", \"b\": [\"\U000e0001\\n\", \"да\"]}", []string{`a = "\u202eevil\u0085"`, `b = ["\udb40\udc01\n","да"]`}},
 		{"application/json", `{}`, []string{" = {}"}},
 		{"text/plain", "x", []string{"not readable"}},
 	} {

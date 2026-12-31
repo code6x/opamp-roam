@@ -6,14 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
-// maxDepth is how deep objects and lists may be nested.
-const maxDepth = 64
+const (
+	// maxDepth is how deep objects and lists may be nested.
+	maxDepth = 64
+	// maxPath is how many characters the keys that lead to a value may have in all.
+	maxPath = 1000
+)
 
 var (
 	errDepth = fmt.Errorf("nesting over %d", maxDepth)
+	errPath  = fmt.Errorf("the keys that lead to a value have more than %d characters", maxPath)
 	errUTF8  = errors.New("the text is not UTF-8")
 )
 
@@ -28,10 +37,11 @@ func parseJSON(data []byte) (any, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	return readJSON(dec, 0)
+	return readJSON(dec, 0, 0)
 }
 
-func readJSON(dec *json.Decoder, depth int) (any, error) {
+// readJSON reads the next value. path is the number of characters of the keys that lead to it.
+func readJSON(dec *json.Decoder, depth, path int) (any, error) {
 	token, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -44,15 +54,15 @@ func readJSON(dec *json.Decoder, depth int) (any, error) {
 		return nil, errDepth
 	}
 	if delim == '[' {
-		return readJSONList(dec, depth+1)
+		return readJSONList(dec, depth+1, path)
 	}
-	return readJSONObject(dec, depth+1)
+	return readJSONObject(dec, depth+1, path)
 }
 
-func readJSONList(dec *json.Decoder, depth int) (any, error) {
+func readJSONList(dec *json.Decoder, depth, path int) (any, error) {
 	list := []any{}
 	for dec.More() {
-		value, err := readJSON(dec, depth)
+		value, err := readJSON(dec, depth, path)
 		if err != nil {
 			return nil, err
 		}
@@ -62,7 +72,7 @@ func readJSONList(dec *json.Decoder, depth int) (any, error) {
 	return list, err
 }
 
-func readJSONObject(dec *json.Decoder, depth int) (any, error) {
+func readJSONObject(dec *json.Decoder, depth, path int) (any, error) {
 	object := map[string]any{}
 	for dec.More() {
 		token, err := dec.Token()
@@ -70,10 +80,14 @@ func readJSONObject(dec *json.Decoder, depth int) (any, error) {
 			return nil, err
 		}
 		key := token.(string)
-		if _, twice := object[key]; twice {
-			return nil, fmt.Errorf("the key %q is there twice in one object", key)
+		below := path + utf8.RuneCountInString(key)
+		if below > maxPath {
+			return nil, errPath
 		}
-		if object[key], err = readJSON(dec, depth); err != nil {
+		if _, twice := object[key]; twice {
+			return nil, fmt.Errorf("the key %.*q is there twice in one object", maxShownText, key)
+		}
+		if object[key], err = readJSON(dec, depth, below); err != nil {
 			return nil, err
 		}
 	}
@@ -107,4 +121,44 @@ func writeJSON(value any) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// checkJSONReaders looks at all keys and texts, also in lists.
+func checkJSONReaders(value any) error {
+	switch v := value.(type) {
+	case string:
+		return checkText(v)
+	case []any:
+		for _, child := range v {
+			if err := checkJSONReaders(child); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			if err := errors.Join(checkKey(key), checkJSONReaders(v[key])); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// jsonText writes a value for a person: what cannot be seen, or turns the direction of the line, is
+// written as an escape.
+func jsonText(value any) string {
+	data, _ := writeJSON(value)
+	var b strings.Builder
+	for _, r := range string(data) {
+		switch {
+		case unicode.IsPrint(r):
+			b.WriteRune(r)
+		case r > 0xffff:
+			high, low := utf16.EncodeRune(r)
+			fmt.Fprintf(&b, `\u%04x\u%04x`, high, low)
+		default:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		}
+	}
+	return b.String()
 }

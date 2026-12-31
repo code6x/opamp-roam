@@ -15,7 +15,11 @@ import (
 	"github.com/code6x/opamp-roam/internal/render"
 	"github.com/code6x/opamp-roam/internal/source"
 	"github.com/code6x/opamp-roam/internal/status"
+	"github.com/code6x/opamp-roam/internal/text"
 )
+
+// maxErrorText is under the limit of GitHub for a comment.
+const maxErrorText = 30000
 
 func checkCommand(_ context.Context, args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("check", flag.ContinueOnError)
@@ -71,7 +75,7 @@ func diffCommand(_ context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		// The comment must say it too: a person may not look into the log of the CI run.
 		if *markdown {
-			fmt.Fprintf(stdout, "**This change is not good. The server would not use it.**\n\n%s\n", diff.Fence("text", err.Error()))
+			fmt.Fprintf(stdout, "**This change is not good. The server would not use it.**\n\n%s\n", diff.Fence("text", text.Cut(err.Error(), maxErrorText)))
 		}
 		return err
 	}
@@ -100,15 +104,18 @@ func loadAndRender(configFile, dir string) (map[string]*render.Config, error) {
 
 func statusCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("status", flag.ContinueOnError)
-	url := flags.String("url", "http://127.0.0.1:4321/status", "the status page of the server")
+	address := flags.String("url", "http://127.0.0.1:4321", "the address of status_listen, or of its page /status")
 	if err := parse(flags, args, stderr, "url"); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, *url, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, *address, nil)
 	if err != nil {
 		return errors.New("--url is not a URL")
+	}
+	if request.URL.Path == "" || request.URL.Path == "/" {
+		request.URL.Path = "/status"
 	}
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {

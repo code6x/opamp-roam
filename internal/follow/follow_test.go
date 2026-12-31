@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -247,4 +249,155 @@ func TestRevisionThatCannotBeSaved(t *testing.T) {
 			f.wantUsed(t, "r1=1")
 		})
 	})
+}
+
+// copyState is what a program that is killed now would leave.
+func copyState(t *testing.T, dir string) string {
+	t.Helper()
+	left := t.TempDir()
+	if err := os.CopyFS(left, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	return left
+}
+
+// rendering runs a follower that hangs in the render of a revision, and then does something.
+func rendering(t *testing.T, f *fixture, revision string, step func(stop func())) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	hangs, goOn, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	f.render = func(cfg *config.Config, files map[string][]byte) (map[string]*render.Config, error) {
+		if string(files["p/base/c.json"]) == revision {
+			close(hangs)
+			<-goOn
+		}
+		return render.Render(cfg, files)
+	}
+	go func() { f.Run(ctx); close(done) }()
+	<-hangs
+	step(cancel)
+	close(goOn)
+	cancel()
+	<-done
+}
+
+func TestRevisionThatEndsTheProgram(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		start(dir, all, &fakeSource{revision: "r1", body: "1"}).during(t, time.Second, nil)
+		rendering(t, start(dir, all, &fakeSource{revision: "r2", body: "2"}), "2", func(func()) { dir = copyState(t, dir) })
+
+		for range 3 { // each start leaves the mark for the next one
+			src := &fakeSource{revision: "r2", body: "2"}
+			f := start(dir, all, src)
+			f.during(t, 10*time.Minute, func() {
+				f.wantUsed(t, "r1=1")
+				if s := f.Status(); s.Revision != "r1" || s.RefusedRevision != "r2" || !strings.Contains(s.RefusedReason, "ended while it checked") {
+					t.Errorf("status: %+v", s)
+				}
+			})
+		}
+		src := &fakeSource{revision: "r2", body: "2"}
+		f := start(dir, all, src)
+		f.during(t, time.Second, func() {
+			src.give("r3", "3", nil)
+			pass(time.Minute)
+			src.give("r2", "2", nil)
+			pass(time.Minute)
+			f.wantUsed(t, "r1=1", "r3=3", "r2=2") // a new revision takes the mark away
+		})
+	})
+}
+
+// A kill after the render has nothing to do with the revision.
+func TestNoMarkAfterTheRender(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		src := &fakeSource{revision: "r1", body: "1"}
+		check := func() {
+			if _, err := os.Stat(filepath.Join(dir, triedFile)); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the mark is there: %v", err)
+			}
+		}
+		start(dir, all, src).during(t, time.Second, func() {
+			check()
+			src.give("r2", "{", nil)
+			pass(time.Minute)
+			check()
+		})
+		start(dir, all, &fakeSource{err: errors.New("no network")}).during(t, time.Second, check)
+	})
+}
+
+func TestSavedRevisionThatEndsTheProgram(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		down := errors.New("no network")
+		start(dir, all, &fakeSource{revision: "r1", body: "1"}).during(t, time.Second, nil)
+		rendering(t, start(dir, all, &fakeSource{err: down}), "1", func(func()) { dir = copyState(t, dir) })
+		f := start(dir, all, &fakeSource{err: down})
+		f.during(t, time.Second, func() { f.wantUsed(t) })
+	})
+}
+
+func TestStopLeavesNoMark(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		src := &fakeSource{revision: "r1", body: "1"}
+		rendering(t, start(dir, all, src), "1", func(stop func()) {
+			stop()
+			synctest.Wait()
+			dir = copyState(t, dir) // killed, because the render takes too long
+		})
+		f := start(dir, all, src)
+		f.during(t, time.Second, func() { f.wantUsed(t, "r1=1") })
+	})
+}
+
+// The first try has a limit of time. It is for the source, not for the render, and it is no stop.
+func TestSlowRenderKeepsItsMark(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		src := &fakeSource{revision: "r1", body: "1"}
+		rendering(t, start(dir, all, src), "1", func(func()) {
+			pass(2 * firstTry)
+			dir = copyState(t, dir)
+		})
+		f := start(dir, all, src)
+		f.during(t, time.Second, func() { f.wantUsed(t) })
+	})
+}
+
+func TestSavedRevisionOfAnotherSource(t *testing.T) {
+	git := func(url, branch, dir string) config.Source {
+		return config.Source{Git: &config.Git{URL: url, Branch: branch, Dir: dir}, Poll: time.Minute}
+	}
+	first := git("ssh://SECRET@git.example.com/a.git", "main", "x")
+	for name, tt := range map[string]struct {
+		source config.Source
+		used   []string
+	}{
+		"the same":       {first, []string{"r1=1"}},
+		"another login":  {git("ssh://git@git.example.com/a.git", "main", "x"), []string{"r1=1"}},
+		"another url":    {git("ssh://SECRET@git.example.com/b.git", "main", "x"), nil},
+		"another branch": {git("ssh://SECRET@git.example.com/a.git", "next", "x"), nil},
+		"another dir":    {git("ssh://SECRET@git.example.com/a.git", "main", ""), nil},
+		"a folder":       {config.Source{Folder: "/srv/configs", Poll: time.Minute}, nil},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			dir := t.TempDir()
+			f := start(dir, all, &fakeSource{revision: "r1", body: "1"})
+			f.cfg.Source = first
+			f.during(t, time.Second, nil)
+			f = start(dir, all, &fakeSource{err: errors.New("no network")})
+			f.cfg.Source = tt.source
+			f.during(t, time.Second, nil)
+			t.Log(name)
+			f.wantUsed(t, tt.used...)
+			if data, err := os.ReadFile(dir + "/" + savedFile); err != nil || bytes.Contains(data, []byte("SECRET")) {
+				t.Errorf("saved: %s, error %v", data, err)
+			}
+		})
+	}
 }

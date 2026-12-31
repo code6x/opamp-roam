@@ -19,14 +19,13 @@ const (
 )
 
 // apply puts a message into the state of its agent. In a message that is not full, a part that is
-// missing did not change.
-func apply(a *agents.Agent, msg *protobufs.AgentToServer, full, polls bool, now time.Time) {
-	a.LastContact = now
-	a.Polls = polls && msg.AgentDisconnect == nil
+// missing did not change. asked is true when the full state is the answer to a question.
+func apply(a *agents.Agent, msg *protobufs.AgentToServer, full, asked bool) {
 	if status := msg.RemoteConfigStatus; status != nil {
-		a.SetReport(status.LastRemoteConfigHash, result(status.Status), status.ErrorMessage)
+		a.SetReport(agents.Report{Hash: status.LastRemoteConfigHash, Result: result(status.Status),
+			Reason: status.ErrorMessage, Full: full, Asked: asked})
 	} else if full {
-		a.SetReport(nil, "", "")
+		a.SetReport(agents.Report{Full: true, Asked: asked})
 	}
 	if health := msg.Health; health != nil {
 		healthy, about := health.Healthy, health.Status

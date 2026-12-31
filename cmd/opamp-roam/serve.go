@@ -69,12 +69,12 @@ func serve(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func
 		}
 		certificate = &loaded
 	}
-	listener, err := net.Listen("tcp", cfg.Listen)
+	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", cfg.Listen)
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
-	statusListener, statusAddr, err := listenStatus(cfg.StatusListen)
+	defer func() { _ = listener.Close() }() // the server closed it already, if it did run
+	statusListener, statusAddr, err := listenStatus(ctx, cfg.StatusListen)
 	if err != nil {
 		return err
 	}
@@ -85,11 +85,11 @@ func serve(ctx context.Context, cfg *config.Config, log *slog.Logger, ready func
 	return a.run(ctx, listener, certificate, statusListener)
 }
 
-func listenStatus(address string) (net.Listener, string, error) {
+func listenStatus(ctx context.Context, address string) (net.Listener, string, error) {
 	if address == "" {
 		return nil, "", nil
 	}
-	listener, err := net.Listen("tcp", address)
+	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", address)
 	if err != nil {
 		return nil, "", err
 	}

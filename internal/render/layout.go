@@ -59,16 +59,16 @@ func (l *layout) find(file string) (*config.File, error) {
 			return &f, nil
 		}
 	}
-	return nil, fmt.Errorf("the profile %q has no file %q", profile, name)
+	return nil, fmt.Errorf("the profile %q has no file %.*q", profile, maxShownText, name)
 }
 
 func unknownFolder(folder string) error {
 	parts := strings.Split(folder, "/")
 	if len(parts) == 3 && parts[1] == "agents" {
-		return fmt.Errorf("the server config has no agent %q with the profile %q", parts[2], parts[0])
+		return fmt.Errorf("the server config has no agent %.*q with the profile %.*q", maxShownText, parts[2], maxShownText, parts[0])
 	}
 	if len(parts) == 3 && parts[1] == "groups" {
-		return fmt.Errorf("no agent of the profile %q is in the group %q", parts[0], parts[2])
+		return fmt.Errorf("no agent of the profile %.*q is in the group %.*q", maxShownText, parts[0], maxShownText, parts[2])
 	}
 	return errors.New("this folder is not known: it is not PROFILE/base, PROFILE/groups/GROUP or PROFILE/agents/AGENT")
 }

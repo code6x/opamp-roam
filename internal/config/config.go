@@ -137,8 +137,30 @@ func Parse(data []byte) (*Config, error) {
 	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
 		return nil, errors.New("more than one YAML document")
 	}
-	if err := cfg.check(); err != nil {
+	if err := errors.Join(checkLists(data), cfg.check()); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// checkLists refuses a null in a list. The YAML library leaves it out without a word, so a list would
+// say something else than what a person reads: [secret, ~] would be [secret], which allows more.
+func checkLists(data []byte) error {
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return err
+	}
+	return checkNulls(&root)
+}
+
+func checkNulls(node *yaml.Node) error {
+	for _, child := range node.Content {
+		if node.Kind == yaml.SequenceNode && child.ShortTag() == "!!null" {
+			return fmt.Errorf("line %d: an empty element in a list", child.Line)
+		}
+		if err := checkNulls(child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
