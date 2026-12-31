@@ -1,0 +1,117 @@
+package render
+
+import (
+	"strings"
+	"testing"
+)
+
+func mergeText(t *testing.T, layers ...string) (string, error) {
+	t.Helper()
+	root, err := parseYAML([]byte(layers[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, layer := range layers[1:] {
+		over, err := parseYAML([]byte(layer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		root = mergeYAML(root, over)
+	}
+	out, err := writeYAML(root)
+	return string(out), err
+}
+
+func TestMergeYAML(t *testing.T) {
+	for _, tt := range []struct{ name, base, over, want string }{
+		{"every depth", "a:\n  b: 1\n  c: {d: 1}\ne: 1\n", "a:\n  c:\n    d: 2\n", "a:\n  b: 1\n  c: {d: 2}\ne: 1\n"},
+		{"a new key goes last", "b: 1\n", "a: 2\n", "b: 1\na: 2\n"},
+		{"a list is replaced", "a: [1, 2]\n", "a: [3]\n", "a: [3]\n"},
+		{"null is a value", "a: {b: 1}\n", "a:\n", "a:\n"},
+		{"tilde stays", "a: {b: 1}\n", "a: ~\n", "a: ~\n"},
+		{"empty object changes nothing", "a:\n  b: 1\n", "a: {}\n", "a:\n  b: 1\n"},
+		{"over an empty object", "{}\n", "a:\n  b: 1\n", "a:\n  b: 1\n"},
+		{"style stays", "a: 'yes'\nb: \"0x1F\"\nc: 1.0\nd: 0o17\n", "z: no\n", "a: 'yes'\nb: \"0x1F\"\nc: 1.0\nd: 0o17\nz: no\n"},
+		{"tag stays", "a: !!str 5\nb: !custom x\n", "c: 1\n", "a: !!str 5\nb: !custom x\nc: 1\n"},
+		{"text of many lines", "a: |\n  one\n  two\n", "b: >-\n  three\n  four\n", "a: |\n  one\n  two\nb: >-\n  three four\n"},
+		{"comments may go", "# top\na: 1 # one\n", "b: 2\n", "a: 1\nb: 2\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := mergeText(t, tt.base, tt.over)
+			if err != nil || got != tt.want {
+				t.Errorf("got %q, error %v, want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestMergeYAMLKeepsItsInput(t *testing.T) {
+	base, _ := parseYAML([]byte("a:\n  b: 1\n"))
+	over, _ := parseYAML([]byte("a:\n  c: 2\n"))
+	mergeYAML(base, over)
+	mergeYAML(base, over)
+	if out, _ := writeYAML(base); string(out) != "a:\n  b: 1\n" {
+		t.Errorf("the merge changed its input: %q", out)
+	}
+}
+
+func TestYAMLRefuses(t *testing.T) {
+	for _, tt := range []struct{ name, in, want string }{
+		{"empty", "", "empty"},
+		{"same key", "a: 1\nb: 1\na: 2\n", `"a" is there twice`},
+		{"same key deep", "x:\n  - y: {a: 1, 'a': 2}\n", `"a" is there twice`},
+		{"two documents", "a: 1\n---\nb: 1\n", "more than one"},
+		{"empty second document", "a: 1\n---\n", "more than one"},
+		{"broken second document", "a: 1\n---\n{", "yaml"},
+		{"syntax", "a: [1\n", "yaml"},
+		{"tab", "a:\n\tb: 1\n", "yaml"},
+		{"wrong bytes", "a: \xff\n", "UTF-8"},
+		{"deep", strings.Repeat("[", 65) + strings.Repeat("]", 65), "nesting over 64"},
+		{"very deep", strings.Repeat("[", 200000), ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parseYAML([]byte(tt.in))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error %v, want one with %q", err, tt.want)
+			}
+		})
+	}
+	if _, err := parseYAML([]byte(strings.Repeat("[", 64) + strings.Repeat("]", 64))); err != nil {
+		t.Errorf("64 levels are allowed: %v", err)
+	}
+	if _, err := parseYAML([]byte("1: a\n'1': b\n")); err != nil {
+		t.Errorf("a number and a text are two keys: %v", err)
+	}
+}
+
+func TestCheckPlain(t *testing.T) {
+	for in, ok := range map[string]bool{
+		"a: {b: [1, {c: 2}]}\n":            true,
+		"'1': a\n":                         true,
+		"!!str 1: a\n":                     true,
+		"a: &x 1\n":                        false,
+		"a: &x {b: 1}\nc: *x\n":            false,
+		"a: &x {b: 1}\nc:\n  <<: *x\n":     false,
+		"a: {<<: {b: 1}}\n":                false,
+		"a: {'<<': {b: 1}}\n":              false,
+		"1: a\n":                           false,
+		"true: a\n":                        false,
+		"~: a\n":                           false,
+		"2001-01-01: a\n":                  false,
+		"? [a, b]\n: c\n":                  false,
+		"? {a: b}\n: c\n":                  false,
+		"a: [{1: x}]\n":                    false,
+		"!custom a: 1\n":                   false,
+		"a: &x k\n? *x\n: hidden\n":        false,
+		"!!binary YQ==: under another key": false,
+	} {
+		root, err := parseYAML([]byte(in))
+		if err != nil {
+			t.Errorf("%q: %v", in, err)
+			continue
+		}
+		if err := checkPlain(root); (err == nil) != ok {
+			t.Errorf("%q: error %v", in, err)
+		}
+	}
+}
