@@ -187,6 +187,19 @@ func TestGitCacheStaysSmall(t *testing.T) {
 	}
 }
 
+func TestFileWithTwoNamesCountsOnce(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "tmp_pack"), make([]byte, 1000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir, "tmp_pack"), filepath.Join(dir, "pack")); err != nil {
+		t.Fatal(err)
+	}
+	if size := dirSize(dir); size != 1000 {
+		t.Errorf("%d bytes", size)
+	}
+}
+
 func TestGitFetchThatIsTooBig(t *testing.T) {
 	repo := gittest.New(t)
 	good := repo.Commit(map[string]string{"configs/a": "1"})
