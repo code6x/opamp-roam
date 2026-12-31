@@ -98,7 +98,7 @@ func TestWholeFileWins(t *testing.T) {
 }
 
 func TestYAMLOfOneLayerIsNotChanged(t *testing.T) {
-	text := "# comment\nb:   &x {c:  1}\r\na: *x\n\n\nd:\n  <<: *x\n"
+	text := "# comment\nb:   {c:  1}\r\na: 0x1\n\n\nd::e: ${env:X}\n"
 	configs := mustRender(t, server(yamlFile(config.Allow{All: true})), map[string]string{"p/base/c.yaml": text})
 	if got := string(configs["c"].Files[0].Body); got != text {
 		t.Errorf("got %q", got)
@@ -202,23 +202,34 @@ func TestLayerIsCheckedAlone(t *testing.T) {
 
 // The word all has no such limits: a person can check the whole file.
 func TestAllowAllCanUseWhatACollectorReads(t *testing.T) {
-	mustRender(t, server(jsonFile(config.Allow{All: true}), yamlFile(config.Allow{All: true})), map[string]string{
+	yaml := yamlFile(config.Allow{All: true})
+	yaml.Merge = false
+	mustRender(t, server(jsonFile(config.Allow{All: true}), yaml), map[string]string{
 		"p/base/c.json": `{"a::b": "${env:X}"}`, "p/base/c.yaml": "on: ${env:X}\na::b: 1\n1: 1\n",
 	})
 }
 
-func TestMoreYAMLLayers(t *testing.T) {
-	cfg := server(yamlFile(config.Allow{All: true}))
-	for name, over := range map[string]string{
-		"anchor": "a: &x 1\n", "alias": "a: &x 1\nb: *x\n", "merge key": "a: {<<: {b: 1}}\n", "number as key": "a: {1: 2}\n",
+// The strict rules are for each file that is merged or has a list, with one layer or more.
+func TestStrictYAML(t *testing.T) {
+	all, list := config.Allow{All: true}, allow("a", "b", "on", "1")
+	for name, body := range map[string]string{
+		"anchor": "a: &x 1\n", "alias": "a: &x 1\nb: *x\n", "merge key": "a: {<<: {b: 1}}\n", "number": "1: 2\n",
+		"1.1 reads it as true": "on: 1\n", "alias as a key": "a: &x b\n*x : 1\n", "list as a key": "a: {? [x] : 1}\n",
+		"object as a key": "a: {? {x: 1} : 1}\n", "line break of 1.1": "a: 1 # x\u2028b: 1\n",
+		"too many": "a: [" + strings.Repeat("x,", maxNodes-2) + "]\n",
 	} {
-		files := map[string]string{"p/base/c.yaml": "z: 1\n", "p/agents/c/c.yaml": over}
-		if _, err := Render(cfg, bytesOf(files)); err == nil || !strings.Contains(err.Error(), "more than one layer") {
-			t.Errorf("%s: error %v", name, err)
-		}
-		delete(files, "p/base/c.yaml")
-		if _, err := Render(cfg, bytesOf(files)); err != nil {
-			t.Errorf("%s alone: %v", name, err)
+		for _, file := range []config.File{
+			{File: "c.yaml", Type: "text/yaml", Allow: all},
+			{File: "c.yaml", Type: "text/yaml", Allow: list},
+			{File: "c.yaml", Type: "text/yaml", Allow: all, Merge: true},
+			{File: "c.yaml", Type: "text/yaml", Allow: list, Merge: true},
+		} {
+			configs, err := Render(server(file), bytesOf(map[string]string{"p/base/c.yaml": body}))
+			if strict := file.Merge || !file.Allow.All; strict && err == nil {
+				t.Errorf("%s: no error, merge %v, all %v", name, file.Merge, file.Allow.All)
+			} else if !strict && (err != nil || string(configs["c"].Files[0].Body) != body) {
+				t.Errorf("%s, sent as it is: error %.300v", name, err)
+			}
 		}
 	}
 }
@@ -244,7 +255,7 @@ func TestAllErrorsAreShown(t *testing.T) {
 
 // A small file can have very many wrong values below a long key.
 func TestErrorsNeedLittleMemory(t *testing.T) {
-	json, yaml := longKeys(230_000)
+	json, yaml := longKeys(190_000) // and less than 50000 keys and values
 	for name, body := range map[string][]byte{"p/base/c.json": json, "p/base/c.yaml": yaml} {
 		render := func(allowed config.Allow) (used int64, err error) {
 			var before, after runtime.MemStats
@@ -363,6 +374,10 @@ func TestLimitForAllValues(t *testing.T) {
 		_, err := Render(server(yamlFile(config.Allow{All: true})), map[string][]byte{"p/base/c.yaml": []byte(list), "p/agents/a/c.yaml": []byte("b: 1\n")})
 		return err
 	}
+	at := []byte("a: [" + strings.Repeat("x,", maxNodes-3) + "]\n")
+	if _, err := Render(server(yamlFile(config.Allow{All: true})), map[string][]byte{"p/base/c.yaml": at}); err != nil {
+		t.Errorf("one layer at the limit: %v", err)
+	}
 	if err := merged(maxNodes); err != nil {
 		t.Errorf("at the limit: %v", err)
 	}
@@ -378,9 +393,11 @@ func TestKeysThatNeedALongTime(t *testing.T) {
 	for b.Len() < 250_000 {
 		b.WriteString("- {? [*x, a] : 1, ? [*x, b] : 2, *x : 1}\n")
 	}
+	file := yamlFile(config.Allow{All: true})
+	file.Merge = false
 	start := time.Now()
-	_, err := Render(server(yamlFile(config.Allow{All: true})), map[string][]byte{"p/base/c.yaml": []byte(b.String())})
-	if err == nil || !strings.Contains(err.Error(), "cannot be a key") || time.Since(start) > 5*time.Second {
+	_, err := Render(server(file), map[string][]byte{"p/base/c.yaml": []byte(b.String())})
+	if err != nil || time.Since(start) > 5*time.Second {
 		t.Errorf("after %v: error %.300v", time.Since(start), err)
 	}
 }
@@ -439,6 +456,7 @@ func TestValues(t *testing.T) {
 		{"text/yaml", "b: &x\n  c: 1\na: *x\nl: [1, a, {k: v}, ~]\nm: !x |\n  1\n  2\n", []string{"b.c = 1", "a = *x", `l = [1, "a", {"k": "v"}, null]`, `m = !x "1\n2\n"`}},
 		{"text/yaml", "a: !!binary ZXZpbA==\nb: !!int \"2\\n- other: 1\"\nc: !!str 5\nd: !!null x\n", []string{`a = !!binary "ZXZpbA=="`, `b = !!int "2\n- other: 1"`, `c = "5"`, `d = !!null "x"`}},
 		{"text/yaml", "a: !x {b: 1}\nc: [!y [1], !!set {d}, 2001-01-01]\n\"\\u202e\": yes\n", []string{`a = !x {"b": 1}`, `c = [!y [1], !!set {"d": null}, 2001-01-01]`, `"\u202e" = "yes"`}},
+		{"text/yaml", "[a]: 1\nb: &x c\n*x : {d: 2}\n", []string{`"[\"a\"]" = 1`, `b = "c"`, `*x.d = 2`}},
 		{"application/json", "{\"a\": \"\u202eevil\u0085\", \"b\": [\"\U000e0001\\n\", \"да\"]}", []string{`a = "\u202eevil\u0085"`, `b = ["\udb40\udc01\n","да"]`}},
 		{"application/json", `{}`, []string{" = {}"}},
 		{"text/plain", "x", []string{"not readable"}},

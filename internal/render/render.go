@@ -24,8 +24,8 @@ const (
 	// maxLayers is for all layers of one merged file together. A parsed file needs much more memory than
 	// its text (YAML: about 170 times).
 	maxLayers = 256 << 10
-	// maxNodes is for the merged file. The YAML library needs up to 1 KB for each key and value while it
-	// writes them. A Collector config of 256 KiB would have about 30000.
+	// maxNodes is for a YAML file with strict rules, and for one that is merged. The YAML library needs up to
+	// 1 KB for each key and value while it writes them. A Collector config of 256 KiB would have about 30000.
 	maxNodes = 50000
 )
 
@@ -83,7 +83,7 @@ func checkLayer(file config.File, raw []byte) error {
 	if err != nil {
 		return err
 	}
-	return doc.checkAllowed(file.Allow)
+	return doc.check(file)
 }
 
 func renderAgent(cfg *config.Config, files map[string][]byte, name string) (*Config, error) {
@@ -136,10 +136,7 @@ func renderFile(file config.File, layers [][]byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if file.Format() == config.YAML {
-			if err := checkPlain(layer.yaml); err != nil {
-				return nil, fmt.Errorf("more than one layer has this file: %w", err)
-			}
+		if layer.yaml != nil {
 			tidy(layer.yaml)
 		}
 		if doc == nil {
@@ -149,7 +146,7 @@ func renderFile(file config.File, layers [][]byte) ([]byte, error) {
 		}
 	}
 	if doc.yaml != nil && countYAML(doc.yaml) > maxNodes {
-		return nil, fmt.Errorf("the merged file has more than %d keys and values", maxNodes)
+		return nil, errNodes
 	}
 	body, err := doc.write()
 	if err != nil {
@@ -160,7 +157,7 @@ func renderFile(file config.File, layers [][]byte) ([]byte, error) {
 	if err != nil || doc.yaml != nil && !sameYAML(doc.yaml, again.yaml) {
 		return nil, errors.New("the merged file cannot be written without a change of a value")
 	}
-	return body, again.checkAllowed(file.Allow)
+	return body, again.check(file)
 }
 
 func fingerprint(files []File) string {

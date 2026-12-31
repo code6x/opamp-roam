@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"sync"
 	"time"
 
@@ -196,7 +195,7 @@ func (f *Follower) try(snap *source.Snapshot) {
 		return
 	}
 	// Saved first: else a restart could give agents an older config than the one they have.
-	if err := statefile.Save(f.cfg.StateDir, savedFile, saved{originOf(f.cfg.Source), *snap}); err != nil {
+	if err := statefile.Save(f.cfg.StateDir, savedFile, saved{f.cfg.Source.Origin(), *snap}); err != nil {
 		f.sourceFails(err)
 		return
 	}
@@ -212,28 +211,8 @@ func (f *Follower) try(snap *source.Snapshot) {
 
 // saved is the file with the last good revision.
 type saved struct {
-	Source origin `json:"source"`
+	Source config.Origin `json:"source"`
 	source.Snapshot
-}
-
-// origin is where a revision comes from. It has no login.
-type origin struct {
-	URL    string `json:"url,omitempty"`
-	Branch string `json:"branch,omitempty"`
-	Dir    string `json:"dir,omitempty"`
-	Folder string `json:"folder,omitempty"`
-}
-
-func originOf(cfg config.Source) origin {
-	if cfg.Git == nil {
-		return origin{Folder: cfg.Folder}
-	}
-	from := origin{Branch: cfg.Git.Branch, Dir: cfg.Git.Dir}
-	if u, err := url.Parse(cfg.Git.URL); err == nil {
-		u.User = nil
-		from.URL = u.String()
-	}
-	return from
 }
 
 // useSaved checks the last good revision with the server config of now.
@@ -248,7 +227,7 @@ func (f *Follower) useSaved() {
 		return
 	}
 	revision := text.Short(last.Revision)
-	if last.Source != originOf(f.cfg.Source) {
+	if last.Source != f.cfg.Source.Origin() {
 		f.log.Warn("the last good revision is from another source: nothing is offered until a new one comes", "revision", revision)
 		return
 	}

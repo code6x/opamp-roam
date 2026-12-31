@@ -17,9 +17,6 @@ const (
 	// holdOffer is how long an offer waits for the full state, which may say that it is not needed. With
 	// the second between two looks it is 10 seconds at most.
 	holdOffer = 9 * time.Second
-	// maxMissing is how long the last known health counts while messages are missing. A failed poll is
-	// normal for a roaming device: the next one brings the full state.
-	maxMissing = time.Minute
 	// repeatAfter is when an offer without an answer is sent again on the same connection. It grows too.
 	repeatAfter = time.Minute
 	// maxZeros is how many times the sequence number 0 may come again and mean a lost answer. An agent
@@ -28,6 +25,7 @@ const (
 
 	acceptsConfig = uint64(protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig)
 	reportsConfig = uint64(protobufs.AgentCapabilities_AgentCapabilities_ReportsRemoteConfig)
+	reportsHealth = uint64(protobufs.AgentCapabilities_AgentCapabilities_ReportsHealth)
 )
 
 // peer is what the server knows of an agent only while it runs.
@@ -43,8 +41,7 @@ type peer struct {
 	accepts  bool // it takes a remote config
 	reports  bool // it reports what it did with it
 
-	missing  time.Time // since when messages are missing, zero: the state is complete
-	asked    bool      // the full state was asked for, and did not come yet
+	asked    bool // the full state was asked for, and did not come yet
 	askedAt  time.Time
 	askPause time.Duration
 
@@ -59,7 +56,7 @@ func grow(pause, first time.Duration) time.Duration { return min(max(2*pause, fi
 
 // hear compares a message with the one before. full means that the message has the full state, so a part
 // that is not in it does not exist.
-func (p *peer) hear(msg *protobufs.AgentToServer, now time.Time) (full bool) {
+func (p *peer) hear(a *agents.Agent, msg *protobufs.AgentToServer, now time.Time) (full bool) {
 	known := string(msg.InstanceUid) == p.instance
 	again := known && msg.SequenceNum == p.sequence
 	gap := known && !again && msg.SequenceNum != p.sequence+1
@@ -69,8 +66,8 @@ func (p *peer) hear(msg *protobufs.AgentToServer, now time.Time) (full bool) {
 	if again && msg.SequenceNum == 0 {
 		p.zeros++
 	}
-	if (!known || gap) && p.missing.IsZero() {
-		p.missing = now
+	if (!known || gap) && a.Missing.IsZero() {
+		a.Missing = now
 	}
 	// The same number means that our answer got lost.
 	if !known || again && (msg.SequenceNum != 0 || p.zeros <= maxZeros) {
@@ -79,12 +76,11 @@ func (p *peer) hear(msg *protobufs.AgentToServer, now time.Time) (full bool) {
 	p.instance, p.sequence = string(msg.InstanceUid), msg.SequenceNum
 	p.accepts, p.reports = msg.Capabilities&acceptsConfig != 0, msg.Capabilities&reportsConfig != 0
 
-	// The description is in the full state only, or when it changed.
-	if msg.AgentDescription == nil {
+	if !hasAll(msg) {
 		return false
 	}
-	full = !p.missing.IsZero() || p.asked
-	p.missing, p.asked, p.askPause = time.Time{}, false, askAgain
+	full = !a.Missing.IsZero() || p.asked
+	a.Missing, p.asked, p.askPause = time.Time{}, false, askAgain
 	return full
 }
 
@@ -100,7 +96,7 @@ func (p *peer) lost() {
 func (p *peer) ask(agent *agents.Agent, now time.Time) bool {
 	// The last report is about the wanted config, but then the agent got another one.
 	unsure := p.reports && agent.Unsure && agent.Reported == agent.Wanted.Hash
-	if p.missing.IsZero() && !unsure || now.Sub(p.askedAt) < p.askPause {
+	if agent.Missing.IsZero() && !unsure || now.Sub(p.askedAt) < p.askPause {
 		return false
 	}
 	p.asked, p.askedAt, p.askPause = true, now, grow(p.askPause, firstPause)
@@ -111,7 +107,7 @@ func (p *peer) ask(agent *agents.Agent, now time.Time) bool {
 func (p *peer) due(agent *agents.Agent, now time.Time) bool {
 	wanted := agent.Wanted.Hash
 	switch {
-	case !p.accepts, now.Sub(p.missing) < holdOffer:
+	case !p.accepts, now.Sub(agent.Missing) < holdOffer:
 		return false
 	case agent.State == agents.Refused:
 		return agent.Retry(now)

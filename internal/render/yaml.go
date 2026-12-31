@@ -82,7 +82,7 @@ func checkYAML(node *yaml.Node, depth, path int) error {
 	for i, child := range node.Content {
 		below := path
 		if node.Kind == yaml.MappingNode {
-			below += utf8.RuneCountInString(node.Content[i&^1].Value)
+			below += utf8.RuneCountInString(keyText(node.Content[i&^1]))
 		}
 		if err := checkYAML(child, depth+1, below); err != nil {
 			return err
@@ -94,15 +94,15 @@ func checkYAML(node *yaml.Node, depth, path int) error {
 func checkKeys(node *yaml.Node, path int) error {
 	seen := map[keyID]bool{}
 	for key := range pairs(node) {
-		if key.Kind != yaml.ScalarNode {
-			return fmt.Errorf("line %d: an alias, a list or an object cannot be a key", key.Line)
+		if key.Kind == yaml.AliasNode && key.Alias.Kind == yaml.ScalarNode {
+			key = key.Alias
 		}
-		if path+utf8.RuneCountInString(key.Value) > maxPath {
+		if path+utf8.RuneCountInString(keyText(key)) > maxPath {
 			return fmt.Errorf("line %d: %w", key.Line, errPath)
 		}
 		id := idOf(key)
 		if seen[id] {
-			return fmt.Errorf("line %d: the key %.*q is there twice in one object", key.Line, maxShownText, key.Value)
+			return fmt.Errorf("line %d: the key %.*q is there twice in one object", key.Line, maxShownText, keyText(key))
 		}
 		seen[id] = true
 	}
@@ -113,6 +113,9 @@ func checkKeys(node *yaml.Node, path int) error {
 type keyID struct{ kind, value string }
 
 func idOf(key *yaml.Node) keyID {
+	if key.Kind != yaml.ScalarNode {
+		return keyID{"", keyText(key)}
+	}
 	tag := key.ShortTag()
 	if tag == stringTag {
 		return keyID{tag, key.Value}
@@ -143,6 +146,14 @@ func idOf(key *yaml.Node) keyID {
 	return keyID{tag, key.Value}
 }
 
+// keyText names a key. A list or an object can be one, when the file has no strict rules.
+func keyText(key *yaml.Node) string {
+	if key.Kind == yaml.ScalarNode {
+		return key.Value
+	}
+	return yamlText(key)
+}
+
 // pairs goes over the keys and values of a mapping.
 func pairs(node *yaml.Node) func(yield func(key, value *yaml.Node) bool) {
 	return func(yield func(key, value *yaml.Node) bool) {
@@ -154,57 +165,48 @@ func pairs(node *yaml.Node) func(yield func(key, value *yaml.Node) bool) {
 	}
 }
 
-// checkPlain makes sure that each reader sees the same keys as this server: no anchors, aliases and
-// merge keys, and only text as a key.
-func checkPlain(node *yaml.Node) error {
-	if node.Kind == yaml.AliasNode || node.Anchor != "" {
+// checkStrict makes sure that each reader sees the same as this server.
+func checkStrict(raw []byte, root *yaml.Node) error {
+	if bytes.ContainsAny(raw, "\u0085\u2028\u2029") { // they end a line in YAML 1.1 only
+		return errors.New("the characters U+0085, U+2028 and U+2029 are not allowed here")
+	}
+	if countYAML(root) > maxNodes {
+		return errNodes
+	}
+	return checkPlain(root, false)
+}
+
+// checkPlain refuses anchors, aliases, merge keys, and a key that some reader does not take as a text.
+func checkPlain(node *yaml.Node, isKey bool) error {
+	switch {
+	case node.Kind == yaml.AliasNode || node.Anchor != "":
 		return fmt.Errorf("line %d: anchors and aliases are not allowed here", node.Line)
+	case !isKey:
+	case node.Value == "<<":
+		return fmt.Errorf("line %d: the merge key << is not allowed here", node.Line)
+	case node.ShortTag() != stringTag || node.Style&quoted == 0 && notText.MatchString(node.Value):
+		return fmt.Errorf("line %d: a key must be a text here: put %.*q in quotes", node.Line, maxShownText, keyText(node))
 	}
-	if node.Kind == yaml.MappingNode {
-		for key := range pairs(node) {
-			if key.Value == "<<" {
-				return fmt.Errorf("line %d: the merge key << is not allowed here", key.Line)
-			}
-			if key.ShortTag() != stringTag {
-				return keyNotText(key)
-			}
-		}
-	}
-	for _, child := range node.Content {
-		if err := checkPlain(child); err != nil {
+	for i, child := range node.Content {
+		if err := checkPlain(child, node.Kind == yaml.MappingNode && i%2 == 0); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func keyNotText(key *yaml.Node) error {
-	return fmt.Errorf("line %d: a key must be a text here: put %.*q in quotes", key.Line, maxShownText, key.Value)
-}
-
-// checkYAMLReaders looks at all keys and texts, also in lists.
-func checkYAMLReaders(node *yaml.Node) error {
+func checkYAMLTexts(node *yaml.Node, isKey bool) error {
 	if node.Kind == yaml.ScalarNode {
-		if err := checkText(decoded(node)); err != nil {
-			return fmt.Errorf("line %d: %w", node.Line, err)
+		check := checkText
+		if isKey {
+			check = checkKey
 		}
-		return nil
-	}
-	if node.Kind == yaml.MappingNode {
-		for key := range pairs(node) {
-			if err := checkKey(key.Value); err != nil {
-				return fmt.Errorf("line %d: %w", key.Line, err)
-			}
-			if key.Style&quoted == 0 && notText.MatchString(key.Value) {
-				return keyNotText(key)
-			}
+		if err := check(decoded(node)); err != nil {
+			return fmt.Errorf("line %d: %w", node.Line, err)
 		}
 	}
 	for i, child := range node.Content {
-		if node.Kind == yaml.MappingNode && i%2 == 0 {
-			continue
-		}
-		if err := checkYAMLReaders(child); err != nil {
+		if err := checkYAMLTexts(child, node.Kind == yaml.MappingNode && i%2 == 0); err != nil {
 			return err
 		}
 	}
@@ -220,14 +222,6 @@ func decoded(node *yaml.Node) string {
 		return value
 	}
 	return node.Value
-}
-
-// checkLineBreaks refuses characters that end a line in YAML 1.1 only: another reader could see other keys.
-func checkLineBreaks(data []byte) error {
-	if strings.ContainsAny(string(data), "\u0085\u2028\u2029") {
-		return errors.New("the characters U+0085, U+2028 and U+2029 are not allowed here")
-	}
-	return nil
 }
 
 // mergeYAML lays over on base, and changes base.

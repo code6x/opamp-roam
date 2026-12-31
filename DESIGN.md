@@ -98,7 +98,8 @@ own files. `null` is a value: it does not delete.
 
 A YAML file that the server merges, or checks against a list in `allow`, has strict rules, so that every YAML reader sees
 the same: no anchor, alias or `<<`, and each key is a text. A key that some YAML versions read as something else (`on`,
-`yes`, `~`, `1_000`) needs quotes. Such a file has 50,000 keys and values at most. The rules are the same for one layer
+`yes`, `~`, `1_000`) needs quotes. Such a file has 50,000 keys and values at most, and
+none of the rare line breaks U+0085, U+2028 and U+2029. The rules are the same for one layer
 and for more. A YAML file with `merge: false` and `allow: all` is sent as it is.
 
 ## Allow list
@@ -116,6 +117,9 @@ The check runs on the rendered file of each agent, and on each layer file alone,
 later layer hides it.
 
 ## Source
+
+When the server config names another source, the wanted configs and the revisions are forgotten, but not what each agent
+runs or refused.
 
 Every `poll` the server looks for a new revision. The time between two tries grows to 10 minutes while the source fails.
 
@@ -152,7 +156,7 @@ once, and the connection is closed. Tokens are long and random, so there is noth
 - **State is per login.** The agent leaves out what did not change, so the last value of each part is kept. When a sequence number is
   missing, or the server knows nothing of this instance, it asks for the full state, and again after a growing pause until
   the state is complete. This holds up an offer for 10 seconds at most. A question that stays
-  open for a minute makes the health unknown.
+  open for a minute makes the health unknown. So an agent that polls seldom can be `applied` until its next message.
 - **A new connection of the same agent** closes the older one: a roaming device often comes back before the old
   connection is found dead.
 - **Not used:** connection settings offers, packages, commands, custom messages.
@@ -165,7 +169,7 @@ once, and the connection is closed. Tokens are long and random, so there is noth
 |---|---|
 | `none` | no config for it in git |
 | `waiting` | the wanted config is not confirmed: the agent is away, did not answer yet, or got another config after its last report |
-| `applied` | it reported the wanted hash as applied, but is not healthy |
+| `applied` | it reported the wanted hash as applied, but is not healthy, or its health is not known now |
 | `active` | applied, and healthy (or it does not report its health) |
 | `refused` | it reported `FAILED` for the wanted hash; its reason is kept |
 

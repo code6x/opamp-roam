@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/code6x/opamp-roam/internal/config"
 	"github.com/code6x/opamp-roam/internal/render"
 	"github.com/code6x/opamp-roam/internal/statefile"
 	"github.com/code6x/opamp-roam/internal/text"
@@ -19,8 +20,11 @@ const stateFile = "agents.json"
 // Store has the state of all agents and the config that each one should have. No method waits for
 // the network or the disk while it holds the lock.
 type Store struct {
-	dir string
-	log *slog.Logger
+	Now func() time.Time // the clock, for tests
+
+	dir    string
+	source config.Origin
+	log    *slog.Logger
 
 	mu       sync.Mutex
 	agents   map[string]*Agent
@@ -29,20 +33,33 @@ type Store struct {
 	watchers []chan struct{}
 }
 
+// saved is the state file.
+type saved struct {
+	Source config.Origin     `json:"source"`
+	Agents map[string]*Agent `json:"agents"`
+}
+
 // NewStore reads the state of before a restart. Only the agents of the server config are kept.
-func NewStore(dir string, names []string, log *slog.Logger) *Store {
-	s := &Store{dir: dir, log: log, agents: map[string]*Agent{}}
-	saved := map[string]*Agent{}
-	if _, err := statefile.Load(dir, stateFile, &saved); err != nil {
+func NewStore(dir string, source config.Origin, names []string, log *slog.Logger) *Store {
+	s := &Store{Now: time.Now, dir: dir, source: source, log: log, agents: map[string]*Agent{}}
+	var last saved
+	if _, err := statefile.Load(dir, stateFile, &last); err != nil {
 		log.Error("the saved state cannot be read: starting without it", "error", err)
-		saved = nil
+		last = saved{}
 	}
+	now := s.Now()
 	for _, name := range names {
-		agent := saved[name]
+		agent := last.Agents[name]
 		if agent == nil {
 			agent = &Agent{State: None}
 		}
 		agent.Name = name
+		if last.Source != source {
+			agent.forgetRevisions()
+		}
+		if agent.Missing.After(now) {
+			agent.Missing = now // the clock was wrong
+		}
 		s.agents[name] = agent
 	}
 	return s
@@ -90,23 +107,43 @@ func (s *Store) Update(name string, change func(a *Agent)) Agent {
 	return s.agents[name].copy()
 }
 
-// Get returns a copy of one agent, and the config that it should have. Without a good revision, or
-// without a file for this agent, that is nil.
-func (s *Store) Get(name string) (Agent, *render.Config) {
+// Offer returns the wanted config when it is due, and keeps that it was sent now. It is one step, so a new
+// revision cannot come in between.
+func (s *Store) Offer(name string, due func(a *Agent) bool) *render.Config {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	config := s.configs[name]
-	if config != nil && config.Hash == "" {
-		config = nil
+	if config == nil || config.Hash == "" || !due(s.agents[name]) {
+		return nil // no good revision yet, no file for this agent, or not now
 	}
-	return s.agents[name].copy(), config
+	s.change(name, func(a *Agent) { a.SetOffered(s.Now()) })
+	return config
+}
+
+// Get gives a copy of one agent, or nil when it is not in the server config.
+func (s *Store) Get(name string) *Agent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.agents[name] == nil {
+		return nil
+	}
+	agent := s.look(name)
+	return &agent
+}
+
+// look gives a copy. The time alone can change the state: an agent that went away tells nothing.
+func (s *Store) look(name string) Agent {
+	if a := s.agents[name]; a.State != a.state(s.Now()) {
+		s.change(name, func(*Agent) {})
+	}
+	return s.agents[name].copy()
 }
 
 func (s *Store) change(name string, change func(a *Agent)) {
 	agent := s.agents[name]
 	before := agent.copy()
 	change(agent)
-	agent.settle()
+	agent.settle(s.Now())
 	if agent.State != before.State {
 		s.logState(before.State, agent)
 	}
@@ -129,11 +166,8 @@ func (s *Store) logState(before State, a *Agent) {
 		level = slog.LevelWarn
 	}
 	args := []any{"agent", a.Name, "state", a.State, "before", before, "revision", text.Short(a.Wanted.Revision)}
-	if a.State == Refused {
-		args = append(args, "reason", a.Reason)
-	}
-	if a.State == Applied {
-		args = append(args, "health", a.Health)
+	if a.State == Refused || a.State == Applied {
+		args = append(args, "reason", "see opamp-roam status") // the text of an agent can hold something private
 	}
 	s.log.Log(context.Background(), level, "agent state", args...)
 }
@@ -150,7 +184,7 @@ func (s *Store) List() []Agent {
 	defer s.mu.Unlock()
 	list := make([]Agent, 0, len(s.agents))
 	for _, name := range slices.Sorted(maps.Keys(s.agents)) {
-		list = append(list, s.agents[name].copy())
+		list = append(list, s.look(name))
 	}
 	return list
 }
@@ -174,6 +208,7 @@ func (s *Store) Run(ctx context.Context) {
 			case <-time.After(time.Second):
 			}
 		case <-minute.C:
+			s.List() // writes the changes of a state that came with the time to the log
 			s.saveContacts()
 		}
 	}
@@ -197,7 +232,7 @@ func (s *Store) save() {
 	for i := range list {
 		all[list[i].Name] = &list[i]
 	}
-	if err := statefile.Save(s.dir, stateFile, all); err != nil {
+	if err := statefile.Save(s.dir, stateFile, saved{s.source, all}); err != nil {
 		s.log.Error("the state of the agents is not saved", "error", err)
 		s.mu.Lock()
 		s.unsaved = true

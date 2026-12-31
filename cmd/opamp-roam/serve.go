@@ -109,7 +109,7 @@ func newApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*app, er
 	}
 	names := slices.Collect(maps.Keys(cfg.Agents))
 	a := &app{cfg: cfg, log: log}
-	a.store = agents.NewStore(cfg.StateDir, names, log)
+	a.store = agents.NewStore(cfg.StateDir, cfg.Source.Origin(), names, log)
 	a.tokens = opamp.NewTokens(cfg.TokensDir, names, log)
 	var err error
 	if a.opamp, err = opamp.New(cfg.Path, a.store, a.tokens, log); err != nil {

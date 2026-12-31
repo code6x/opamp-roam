@@ -97,7 +97,7 @@ func walkYAML(path []string, node *yaml.Node, visit func([]string, any)) {
 		return
 	}
 	for key, value := range pairs(node) {
-		walkYAML(append(path, key.Value), value, visit)
+		walkYAML(append(path, keyText(key)), value, visit)
 	}
 }
 
@@ -108,14 +108,24 @@ func valueText(value any) string {
 	return jsonText(value)
 }
 
-// checkAllowed compares each value with the allow list.
-func (d *document) checkAllowed(allow config.Allow) error {
-	if allow.All {
+// check looks at a file as far as the server config asks for it.
+func (d *document) check(file config.File) error {
+	if d.yaml != nil && (file.Merge || !file.Allow.All) {
+		if err := checkStrict(d.raw, d.yaml); err != nil {
+			return err
+		}
+	}
+	if file.Allow.All {
 		return nil
 	}
-	if err := d.checkReaders(); err != nil {
+	if err := d.checkCollector(); err != nil {
 		return err
 	}
+	return d.checkAllowed(file.Allow)
+}
+
+// checkAllowed compares each value with the allow list.
+func (d *document) checkAllowed(allow config.Allow) error {
 	var errs problems
 	d.walk(func(path []string, value any) {
 		if len(path) == 0 && isEmptyObject(value) {
@@ -143,16 +153,15 @@ func isEmptyObject(value any) bool {
 	return ok && len(object) == 0
 }
 
-// checkReaders refuses what an agent can read in another way than this server: the allow list would
-// be compared with other keys than the ones that the agent sees.
-func (d *document) checkReaders() error {
+// checkCollector looks at all keys and texts, also in lists. An OpenTelemetry Collector would see other ones
+// than the allow list.
+func (d *document) checkCollector() error {
 	if d.format == config.JSON {
-		return checkJSONReaders(d.json)
+		return checkJSONTexts(d.json)
 	}
-	return errors.Join(checkLineBreaks(d.raw), checkPlain(d.yaml), checkYAMLReaders(d.yaml))
+	return checkYAMLTexts(d.yaml, false)
 }
 
-// checkKey and checkText are for the OpenTelemetry Collector.
 func checkKey(key string) error {
 	if strings.Contains(key, "::") {
 		return fmt.Errorf("the key %.*q: `::` is not allowed here, some agents read it as two keys", maxShownText, key)

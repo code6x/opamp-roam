@@ -48,9 +48,13 @@ func TestYAMLRefuses(t *testing.T) {
 		{"empty", "", "empty"},
 		{"same key", "a: 1\nb: 1\na: 2\n", `"a" is there twice`},
 		{"same key deep", "x:\n  - y: {a: 1, 'a': 2}\n", `"a" is there twice`},
-		{"alias as a key", "&x a: 1\n*x : 2\n", "line 2: an alias, a list"},
-		{"list as a key", "a:\n  ? [a]\n  : 1\n", "cannot be a key"},
-		{"object as a key", "- {{a: 1}: 1}\n", "cannot be a key"},
+		{"same key, alias", "&x a: 1\n*x : 2\n", `"a" is there twice`},
+		{"same key, list", "a:\n  ? [a]\n  : 1\n  ? ['a']\n  : 2\n", "twice"},
+		{"same key, object", "- {{a: 1}: 1, {a: 1}: 2}\n", "twice"},
+		{"same key, alias of a list", "a: &x [a]\nb: {*x : 1, *x : 2}\n", "twice"},
+		{"long list as a key", "? [" + strings.Repeat("a, ", maxPath/3) + "]\n: 1\n", "more than 1000 characters"},
+		{"long keys below a list", "? [" + strings.Repeat("a", maxPath/2) + "]\n: {" + strings.Repeat("a", maxPath/2) + ": 1}\n", "more than 1000 characters"},
+		{"alias of a long text as a key", "a: &x " + strings.Repeat("a", maxPath+1) + "\n*x : 1\n", "more than 1000 characters"},
 		{"same key, number", "1: a\n0x1: b\n", `"0x1" is there twice`},
 		{"same key, number with _", "1000: a\n1_000: b\n", "twice"},
 		{"same key, float", "1: a\n1.0: b\n", "twice"},
@@ -84,7 +88,7 @@ func TestYAMLRefuses(t *testing.T) {
 	if _, err := parseYAML([]byte(strings.Repeat("[", 64) + strings.Repeat("]", 64))); err != nil {
 		t.Errorf("64 levels are allowed: %v", err)
 	}
-	for _, in := range []string{"1: a\n'1': b\n", "1: a\n1.5: b\n", "true: a\n'true': b\n", "!x a: 1\na: 2\n", "a: 100%\nb: ' %'\n"} {
+	for _, in := range []string{"1: a\n'1': b\n", "1: a\n1.5: b\n", "true: a\n'true': b\n", "!x a: 1\na: 2\n", "a: &x b\n*x : 1\na/b: 1\n", "[a]: 1\n[b]: 1\n{a: 1}: 1\n'[a]': 1\n", "a: 100%\nb: ' %'\n"} {
 		if _, err := parseYAML([]byte(in)); err != nil {
 			t.Errorf("%q: %v", in, err)
 		}
@@ -95,7 +99,7 @@ func TestCheckPlain(t *testing.T) {
 	for in, ok := range map[string]bool{
 		"a: {b: [1, {c: 2}]}\n":            true,
 		"'1': a\n":                         true,
-		"!!str 1: a\n":                     true,
+		"!!str 1: a\n":                     false,
 		"a: &x 1\n":                        false,
 		"a: &x {b: 1}\nc: *x\n":            false,
 		"a: &x {b: 1}\nc:\n  <<: *x\n":     false,
@@ -114,7 +118,7 @@ func TestCheckPlain(t *testing.T) {
 			t.Errorf("%q: %v", in, err)
 			continue
 		}
-		if err := checkPlain(root); (err == nil) != ok {
+		if err := checkPlain(root, false); (err == nil) != ok {
 			t.Errorf("%q: error %v", in, err)
 		}
 	}
@@ -123,21 +127,21 @@ func TestCheckPlain(t *testing.T) {
 // The words and numbers are the ones of the types of YAML 1.1 (yaml.org/type) and of the core schema of 1.2.
 func TestKeysThatAReaderCanChange(t *testing.T) {
 	for _, key := range strings.Fields(`y Y yes Yes YES n N no No NO true True TRUE false FALSE on On ON off Off OFF
-		~ null Null NULL = << 0 -1 +1 . 017 0o17 0x1F 0b1010 1_000 0x_1 190:20:30 1:20.5 1. .5 -.5 1.5e+3 6.8523015e+5 1e3
+		~ null Null NULL = 0 -1 +1 . 017 0o17 0x1F 0b1010 1_000 0x_1 190:20:30 1:20.5 1. .5 -.5 1.5e+3 6.8523015e+5 1e3
 		.inf -.inf +.INF .nan .NaN 2001-12-14 2001-12-14t21:59:43.10-05:00 2001-1-1T1:2:3Z`) {
 		root := &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
 			{Kind: yaml.ScalarNode, Tag: stringTag, Value: key}, {Kind: yaml.ScalarNode, Value: "x"}}}
-		if err := checkYAMLReaders(root); err == nil || !strings.Contains(err.Error(), "in quotes") {
+		if err := checkPlain(root, false); err == nil || !strings.Contains(err.Error(), "in quotes") {
 			t.Errorf("%q: error %v", key, err)
 		}
 		root.Content[0].Style = yaml.SingleQuotedStyle
-		if err := checkYAMLReaders(root); err != nil {
+		if err := checkPlain(root, false); err != nil {
 			t.Errorf("%q in quotes: %v", key, err)
 		}
 	}
 	for _, key := range strings.Fields("a yesterday nob ony battery_save 4317/tcp 1st -x .hidden _1 inf nan <<< == нет service.name host-1") {
-		if err := checkYAMLReaders(&yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
-			{Kind: yaml.ScalarNode, Tag: stringTag, Value: key}, {Kind: yaml.ScalarNode, Value: "x"}}}); err != nil {
+		if err := checkPlain(&yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: stringTag, Value: key}, {Kind: yaml.ScalarNode, Value: "x"}}}, false); err != nil {
 			t.Errorf("%q: %v", key, err)
 		}
 	}

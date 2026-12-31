@@ -46,6 +46,10 @@ const (
 	// A refused config is offered again after firstRetry, and each time the pause is twice as long.
 	firstRetry = time.Hour
 	maxRetry   = 24 * time.Hour
+
+	// maxMissing is how long the last known health counts while messages are missing. A failed poll is
+	// normal for a roaming device: the next one brings the full state.
+	maxMissing = time.Minute
 )
 
 // Config is a config by its fingerprint, and the revision that brought it.
@@ -73,7 +77,7 @@ type Agent struct {
 	TriedAt     time.Time     `json:"tried_at"`    // when it refused it, or when it was offered again
 	RetryPause  time.Duration `json:"retry_pause"` // how long it is not offered after that
 
-	Incomplete bool `json:"incomplete"` // messages are missing for some time, so the health may be old
+	Missing time.Time `json:"missing_since"` // since when messages are missing, zero: the state is complete
 
 	Healthy *bool  `json:"healthy"` // nil: it does not report its health
 	Health  string `json:"health"`
@@ -141,6 +145,17 @@ func (a *Agent) SetVersion(version string) {
 	a.Version = text.Clean(version, 100)
 }
 
+// HealthKnown is false when messages are missing for some time: the health may be old.
+func (a *Agent) HealthKnown(now time.Time) bool {
+	return a.Missing.IsZero() || now.Sub(a.Missing) < maxMissing
+}
+
+// forgetRevisions is for a state from another source. What the agent runs and refused stays.
+func (a *Agent) forgetRevisions() {
+	a.Wanted, a.Known = Config{}, nil
+	a.Offered.Revision, a.Running.Revision = "", ""
+}
+
 func (a *Agent) want(next Config) {
 	if a.Wanted.Hash == next.Hash {
 		return // the same config from a newer commit changes nothing
@@ -153,8 +168,8 @@ func (a *Agent) want(next Config) {
 	a.Wanted = next
 }
 
-// settle works out what follows from the other fields.
-func (a *Agent) settle() {
+// settle works out what follows from the other fields and the time.
+func (a *Agent) settle(now time.Time) {
 	switch {
 	case a.Reported == "":
 		a.Running = Config{}
@@ -165,10 +180,10 @@ func (a *Agent) settle() {
 			a.RefusedHash, a.Reason = "", ""
 		}
 	}
-	a.State = a.state()
+	a.State = a.state(now)
 }
 
-func (a *Agent) state() State {
+func (a *Agent) state(now time.Time) State {
 	switch {
 	case a.Wanted.Hash == "":
 		return None
@@ -176,7 +191,7 @@ func (a *Agent) state() State {
 		return Refused
 	case a.Reported != a.Wanted.Hash || a.Unsure || a.ReportResult != ResultApplied:
 		return Waiting
-	case a.Incomplete || a.Healthy != nil && !*a.Healthy:
+	case !a.HealthKnown(now) || a.Healthy != nil && !*a.Healthy:
 		return Applied
 	}
 	return Active

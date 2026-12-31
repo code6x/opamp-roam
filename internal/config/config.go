@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net/url"
 	"os"
 	"time"
 
@@ -49,6 +50,27 @@ type Git struct {
 	TokenFile      string `yaml:"token_file"`
 	KeyFile        string `yaml:"key_file"`
 	KnownHostsFile string `yaml:"known_hosts_file"`
+}
+
+// Origin is where a revision comes from. It has no login. What is kept from one origin means nothing in another.
+type Origin struct {
+	URL    string `json:"url,omitempty"`
+	Branch string `json:"branch,omitempty"`
+	Dir    string `json:"dir,omitempty"`
+	Folder string `json:"folder,omitempty"`
+}
+
+// Origin follows from the source.
+func (s Source) Origin() Origin {
+	if s.Git == nil {
+		return Origin{Folder: s.Folder}
+	}
+	from := Origin{Branch: s.Git.Branch, Dir: s.Git.Dir}
+	if u, err := url.Parse(s.Git.URL); err == nil {
+		u.User = nil
+		from.URL = u.String()
+	}
+	return from
 }
 
 // Profile is a type of agent.

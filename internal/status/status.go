@@ -43,7 +43,7 @@ type Agent struct {
 // NewAgent takes what is shown from the state of an agent.
 func NewAgent(a *agents.Agent, profile string, now time.Time) Agent {
 	healthy, health := a.Healthy, a.Health
-	if a.Incomplete {
+	if !a.HealthKnown(now) {
 		healthy, health = nil, "not known: messages of the agent are missing"
 	}
 	reason := ""

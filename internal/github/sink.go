@@ -140,7 +140,7 @@ func (s *Sink) step(ctx context.Context, name string) (more bool, err error) {
 				return true, s.onlyThisAgent(name, rec, err)
 			}
 		}
-		agent := s.agent(name) // what is true now, not when the round began
+		agent := s.store.Get(name) // what is true now, not when the round began
 		now := time.Now()
 		do, state, about := next(*rec, agent, now)
 		switch {
@@ -168,15 +168,6 @@ func (s *Sink) step(ctx context.Context, name string) (more bool, err error) {
 		return true, nil
 	}
 	return false, ctx.Err()
-}
-
-func (s *Sink) agent(name string) *agents.Agent {
-	for _, agent := range s.store.List() {
-		if agent.Name == name {
-			return &agent
-		}
-	}
-	return nil
 }
 
 func (s *Sink) save() {
@@ -239,7 +230,7 @@ func (s *Sink) onlyThisAgent(name string, rec *record, err error) error {
 	if !gone && !refused {
 		return err
 	}
-	agent := s.agent(name)
+	agent := s.store.Get(name)
 	switch {
 	case agent == nil || rec.Config != agent.Wanted:
 		// It is about a deployment of before: nothing depends on it any more.

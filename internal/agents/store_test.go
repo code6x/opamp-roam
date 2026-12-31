@@ -13,12 +13,18 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/code6x/opamp-roam/internal/config"
 	"github.com/code6x/opamp-roam/internal/render"
 )
 
 func newStore(t *testing.T, dir string) (*Store, *bytes.Buffer) {
+	t.Helper()
+	return newStoreOf(config.Origin{URL: "https://example.com/configs"}, dir)
+}
+
+func newStoreOf(source config.Origin, dir string) (*Store, *bytes.Buffer) {
 	var log bytes.Buffer
-	return NewStore(dir, []string{"a", "b"}, slog.New(slog.NewTextHandler(&log, nil))), &log
+	return NewStore(dir, source, []string{"a", "b"}, slog.New(slog.NewTextHandler(&log, nil))), &log
 }
 
 func wanted(hashes ...string) map[string]*render.Config {
@@ -56,8 +62,8 @@ func TestStates(t *testing.T) {
 	step("wanted", s.List()[0], Waiting)
 	step("applying", report(s, "aa", ResultApplying, ""), Waiting)
 	step("applied, no health", report(s, "aa", ResultApplied, ""), Active)
-	step("messages are missing", s.Update("a", func(a *Agent) { a.Incomplete = true }), Applied)
-	step("the full state is there", s.Update("a", func(a *Agent) { a.Incomplete = false }), Active)
+	step("messages are missing", s.Update("a", func(a *Agent) { a.Missing = s.Now().Add(-maxMissing) }), Applied)
+	step("the full state is there", s.Update("a", func(a *Agent) { a.Missing = time.Time{} }), Active)
 	step("not healthy", health(&no), Applied)
 	step("healthy", health(&yes), Active)
 	s.Publish("r2", wanted("bb"))
@@ -70,6 +76,9 @@ func TestStates(t *testing.T) {
 	}
 	s.Publish("r3", wanted(""))
 	step("no config", s.List()[0], None)
+	if strings.Contains(log.String(), "bad key") || strings.Contains(log.String(), "text") {
+		t.Errorf("the log has the words of the agent:\n%s", log)
+	}
 	if lines := strings.Count(log.String(), "agent state"); lines != 9 {
 		t.Errorf("%d log lines, want one for each change of a state:\n%s", lines, log)
 	}
@@ -148,18 +157,131 @@ func TestRefusal(t *testing.T) {
 	}
 }
 
-func TestPublishGivesTheConfig(t *testing.T) {
+func TestOffer(t *testing.T) {
 	s, _ := newStore(t, t.TempDir())
-	if _, config := s.Get("a"); config != nil {
-		t.Errorf("before a good revision: %v", config)
+	offer := func(name string, due bool) string {
+		config := s.Offer(name, func(a *Agent) bool { return due && a.Name == name })
+		if config == nil {
+			return "none"
+		}
+		return config.Hash
+	}
+	if got := offer("a", true); got != "none" {
+		t.Errorf("before a good revision: %s", got)
 	}
 	s.Publish("r1", wanted("aa"))
-	if _, config := s.Get("a"); config == nil || config.Hash != "aa" {
-		t.Errorf("after it: %v", config)
+	if got := offer("b", true); got != "none" {
+		t.Errorf("an agent without a file: %s", got)
 	}
-	if _, config := s.Get("b"); config != nil {
-		t.Errorf("an agent without a file: %v", config)
+	if got := offer("a", false); got != "none" || s.Get("a").Offered.Hash != "" {
+		t.Errorf("not due: %s, %+v", got, s.Get("a"))
 	}
+	if got := offer("a", true); got != "aa" || s.Get("a").Offered != (Config{"aa", "r1"}) {
+		t.Errorf("due: %s, %+v", got, s.Get("a"))
+	}
+	if s.Get("c") != nil {
+		t.Error("an agent that is not in the server config")
+	}
+}
+
+// save ends a store, as a stop of the server does.
+func save(t *testing.T, s *Store) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.Run(ctx)
+}
+
+// Another source can give the same files. Then the revisions of before mean nothing any more.
+func TestStateOfAnotherSource(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := newStoreOf(config.Origin{Folder: "/configs"}, dir)
+	s.Publish("old1", wanted("aa", "bb"))
+	report(s, "aa", ResultApplied, "")
+	s.Update("b", func(a *Agent) { a.SetReport(Report{Hash: []byte{0xbb}, Result: ResultApplied}); a.SetOffered(s.Now()) })
+	s.Publish("old2", wanted("cc", "bb"))
+	report(s, "cc", ResultFailed, "no")
+	save(t, s)
+
+	for hash, state := range map[string]State{"aa": Waiting, "cc": Refused, "dd": Waiting} {
+		s, _ := newStoreOf(config.Origin{URL: "https://example.com/configs", Branch: "main"}, dir)
+		a, b := s.Get("a"), s.Get("b")
+		if a.State != None || a.Wanted != (Config{}) || a.Running != (Config{Hash: "aa"}) || b.Running != (Config{Hash: "bb"}) {
+			t.Errorf("before a revision: %+v and %+v", a, b)
+		}
+		s.Publish("new", wanted(hash, "bb"))
+		a, b = s.Get("a"), s.Get("b")
+		if a.State != state || a.Wanted != (Config{hash, "new"}) || a.Running != (Config{Hash: "aa"}) || strings.Contains(fmt.Sprint(a, b), "old") {
+			t.Errorf("%s: %+v", hash, a)
+		}
+		if b.State != Active || b.Wanted != (Config{"bb", "new"}) || b.Running != b.Wanted {
+			t.Errorf("the same config: %+v", b)
+		}
+	}
+}
+
+// The health is known for a minute after the first message that is missing. Nothing else comes.
+func TestTimeAloneChangesTheState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		s, log := newStore(t, dir)
+		s.Publish("r1", wanted("aa"))
+		report(s, "aa", ResultApplied, "")
+		s.Update("a", func(a *Agent) { a.Missing = s.Now() })
+		save(t, s)
+		changed := s.Watch()
+		time.Sleep(maxMissing - time.Second)
+		if a := s.List()[0]; a.State != Active || !a.HealthKnown(s.Now()) || len(changed) != 0 {
+			t.Errorf("before a minute: %+v", a)
+		}
+		time.Sleep(time.Second)
+		if after, _ := newStore(t, dir); after.Get("a").State != Applied {
+			t.Errorf("after a restart: %+v", after.Get("a"))
+		}
+		lines := func() int { return strings.Count(log.String(), "state=applied before=active") }
+		for range 3 {
+			if a, b := s.Get("a"), s.List()[0]; a.State != Applied || b.State != Applied || a.HealthKnown(s.Now()) || len(changed) != 1 || lines() != 1 {
+				t.Errorf("after a minute: %+v\n%s", a, log)
+			}
+		}
+	})
+}
+
+// Nobody asks for the state, and the log gets its line.
+func TestTimeAloneIsLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, log := newStore(t, t.TempDir())
+		s.Publish("r1", wanted("aa"))
+		report(s, "aa", ResultApplied, "")
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { s.Run(ctx); close(done) }()
+		time.Sleep(10 * time.Second)
+		s.Update("a", func(a *Agent) { a.Missing = s.Now() })
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		if !strings.Contains(log.String(), "state=applied before=active") {
+			t.Errorf("log:\n%s", log)
+		}
+		cancel()
+		<-done
+	})
+}
+
+// The clock was in the future when a message was missing.
+func TestMissingWithAWrongClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		s, _ := newStore(t, dir)
+		s.Publish("r1", wanted("aa"))
+		report(s, "aa", ResultApplied, "")
+		s.Update("a", func(a *Agent) { a.Missing = s.Now().AddDate(10, 0, 0) })
+		save(t, s)
+		s, _ = newStore(t, dir)
+		time.Sleep(maxMissing)
+		if a := s.Get("a"); a.State != Applied {
+			t.Errorf("%+v", a)
+		}
+	})
 }
 
 func TestStateAfterARestart(t *testing.T) {

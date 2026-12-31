@@ -78,9 +78,12 @@ func TestHandler(t *testing.T) {
 
 func TestHealthOfAnIncompleteState(t *testing.T) {
 	yes := true
-	agent := agents.Agent{Name: "phone-a", State: agents.Applied, Healthy: &yes, Health: "ok", Incomplete: true}
+	agent := agents.Agent{Name: "phone-a", State: agents.Applied, Healthy: &yes, Health: "ok", Missing: now.Add(-time.Minute)}
 	if a := NewAgent(&agent, "android", now); a.Healthy != nil || !strings.Contains(a.Health, "not known") {
 		t.Errorf("%+v", a)
+	}
+	if a := NewAgent(&agent, "android", now.Add(-time.Second)); a.Healthy == nil || a.Health != "ok" {
+		t.Errorf("before a minute: %+v", a)
 	}
 }
 

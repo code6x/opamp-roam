@@ -41,6 +41,14 @@ func apply(a *agents.Agent, msg *protobufs.AgentToServer, full bool) {
 	}
 }
 
+// hasAll tells if each part is there that this server uses and that the capabilities of the agent promise. The
+// Go client leaves out its health in the first message on a new connection.
+func hasAll(msg *protobufs.AgentToServer) bool {
+	return msg.AgentDescription != nil &&
+		(msg.RemoteConfigStatus != nil || msg.Capabilities&reportsConfig == 0) &&
+		(msg.Health != nil || msg.Capabilities&reportsHealth == 0)
+}
+
 func result(status protobufs.RemoteConfigStatuses) agents.Result {
 	switch status {
 	case protobufs.RemoteConfigStatuses_RemoteConfigStatuses_APPLIED:

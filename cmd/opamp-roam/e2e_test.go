@@ -454,3 +454,26 @@ func TestStatusCommand(t *testing.T) {
 		t.Errorf("exit code %d without a server", code)
 	}
 }
+
+// The same files come from another place, so the revision of before means nothing any more.
+func TestAnotherSource(t *testing.T) {
+	const body = `{"name":"same"}`
+	s := newServer(t)
+	git := s.cfg.Source
+	s.cfg.Source = config.Source{Folder: folder(t, map[string]string{"android/base/config.json": body}), Poll: git.Poll}
+	s.start()
+	phone := &testAgent{server: s}
+	phone.start()
+	defer phone.stop()
+	s.eventually("the folder", func() bool { return s.agent().State == agents.Active })
+	s.stop()
+
+	s.cfg.Source = git
+	commit := s.repo.Commit(map[string]string{"configs/android/base/config.json": body})
+	s.start()
+	s.waitFor(agents.Active, commit)
+	if a := s.agent(); a.Running != a.Wanted {
+		t.Errorf("agent: %+v", a)
+	}
+	phone.want(body)
+}

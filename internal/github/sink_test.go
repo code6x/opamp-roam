@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/code6x/opamp-roam/internal/agents"
+	"github.com/code6x/opamp-roam/internal/config"
 	"github.com/code6x/opamp-roam/internal/render"
 )
 
@@ -140,7 +141,7 @@ func inBubble(t *testing.T, test func(f *fixture)) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &fixture{t: t, github: &fakeGitHub{statuses: map[int][]newStatus{}}, dir: t.TempDir(), log: &bytes.Buffer{}}
 		f.write("token", token+"\n")
-		f.store = agents.NewStore(f.dir, []string{"phone-a", "phone-b"}, slog.New(slog.DiscardHandler))
+		f.store = agents.NewStore(f.dir, config.Origin{Folder: "/before"}, []string{"phone-a", "phone-b"}, slog.New(slog.DiscardHandler))
 		f.start()
 		test(f)
 		f.stop()
@@ -499,7 +500,7 @@ func TestAgentThatIsTakenOut(t *testing.T) {
 		want := []string{"phone-a aaaa", "phone-b aaaa", "1 success", "2 queued"}
 		f.wantWrites(want...)
 		f.stop()
-		f.store = agents.NewStore(f.dir, []string{"phone-c"}, slog.New(slog.DiscardHandler))
+		f.store = agents.NewStore(f.dir, config.Origin{Folder: "/before"}, []string{"phone-c"}, slog.New(slog.DiscardHandler))
 		f.start()
 		want = append(want, "1 inactive", "2 inactive")
 		f.wantWrites(want...)
@@ -509,6 +510,35 @@ func TestAgentThatIsTakenOut(t *testing.T) {
 		}
 		f.start()
 		f.wantWrites(want...)
+	})
+}
+
+// Another source has the same files. The revision of before is not in its repo.
+func TestAnotherSource(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		ctx, cancel := context.WithCancel(f.t.Context())
+		cancel()
+		f.publish("a")
+		f.report("a", agents.ResultApplied, "")
+		f.wantWrites("phone-a aaaa", "1 success")
+		f.stop()
+		f.store.Run(ctx) // saves the state
+		f.store = agents.NewStore(f.dir, config.Origin{Folder: "/after"}, []string{"phone-a", "phone-b"}, slog.New(slog.DiscardHandler))
+		f.start()
+		f.wantWrites("phone-a aaaa", "1 success")
+		f.store.Publish(revision("b"), map[string]*render.Config{"phone-a": {Hash: "aa"}, "phone-b": {}})
+		f.wantWrites("phone-a aaaa", "1 success", "phone-a bbbb", "2 success")
+	})
+}
+
+// The agent went away while the server did not know its health.
+func TestHealthThatGetsOld(t *testing.T) {
+	inBubble(t, func(f *fixture) {
+		f.publish("a")
+		f.report("a", agents.ResultApplied, "")
+		f.wantWrites("phone-a aaaa", "1 success")
+		f.store.Update("phone-a", func(a *agents.Agent) { a.Missing = time.Now() })
+		f.wantWrites("phone-a aaaa", "1 success", "1 in_progress")
 	})
 }
 
@@ -524,7 +554,7 @@ func TestRemovedAgentThatCannotBeEnded(t *testing.T) {
 				}
 				return nil
 			})
-			f.store = agents.NewStore(f.dir, []string{"phone-c"}, slog.New(slog.DiscardHandler))
+			f.store = agents.NewStore(f.dir, config.Origin{Folder: "/before"}, []string{"phone-c"}, slog.New(slog.DiscardHandler))
 			f.start()
 			f.wantWrites("phone-a aaaa", "1 queued")
 			f.stop()

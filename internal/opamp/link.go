@@ -1,6 +1,7 @@
 package opamp
 
 import (
+	"context"
 	"net"
 	"slices"
 	"sync"
@@ -30,10 +31,26 @@ type linkListener struct {
 	net.Listener
 	server *Server
 	room   chan struct{}
+	closed <-chan struct{}
+	end    func()
+}
+
+func (s *Server) limit(listener net.Listener, room int) *linkListener {
+	ctx, end := context.WithCancel(context.Background())
+	return &linkListener{listener, s, make(chan struct{}, room), ctx.Done(), end}
+}
+
+func (l *linkListener) Close() error {
+	l.end()
+	return l.Listener.Close()
 }
 
 func (l *linkListener) Accept() (net.Conn, error) {
-	l.room <- struct{}{}
+	select {
+	case l.room <- struct{}{}:
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
 	conn, err := l.Listener.Accept()
 	if err != nil {
 		<-l.room

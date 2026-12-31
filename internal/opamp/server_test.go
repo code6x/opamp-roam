@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/open-telemetry/opamp-go/server/types"
 
 	"github.com/code6x/opamp-roam/internal/agents"
+	"github.com/code6x/opamp-roam/internal/config"
 	"github.com/code6x/opamp-roam/internal/render"
 )
 
@@ -75,11 +77,12 @@ func newFixture(t *testing.T) *fixture {
 	f.time = f.start
 	log := slog.New(slog.NewTextHandler(f.log, nil))
 	tokens, _, _ := testTokens(t)
-	server, err := New("/v1/opamp", agents.NewStore(t.TempDir(), []string{"a", "b"}, log), tokens, log)
+	store := agents.NewStore(t.TempDir(), config.Origin{}, []string{"a", "b"}, log)
+	store.Now = func() time.Time { f.clock.Lock(); defer f.clock.Unlock(); return f.time }
+	server, err := New("/v1/opamp", store, tokens, log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.now = func() time.Time { f.clock.Lock(); defer f.clock.Unlock(); return f.time }
 	f.Server = server
 	f.publish("01")
 	return f
@@ -100,14 +103,12 @@ func (f *fixture) publish(hash string) {
 	f.Push()
 }
 
-func (f *fixture) agent() agents.Agent {
-	a, _ := f.store.Get("a")
-	return a
-}
+func (f *fixture) agent() agents.Agent { return *f.store.Get("a") }
 
-// message has the full state, unless a change takes parts away.
+// message has the full state of a healthy agent without a config, unless a change takes parts away.
 func message(sequence uint64, changes ...func(m *protobufs.AgentToServer)) *protobufs.AgentToServer {
 	m := &protobufs.AgentToServer{InstanceUid: uid1, SequenceNum: sequence, Capabilities: allCapabilities,
+		RemoteConfigStatus: &protobufs.RemoteConfigStatus{}, Health: &protobufs.ComponentHealth{Healthy: true},
 		AgentDescription: &protobufs.AgentDescription{IdentifyingAttributes: []*protobufs.KeyValue{{Key: "service.version",
 			Value: &protobufs.AnyValue{Value: &protobufs.AnyValue_StringValue{StringValue: "1.2.3"}}}}}}
 	for _, change := range changes {
@@ -116,7 +117,10 @@ func message(sequence uint64, changes ...func(m *protobufs.AgentToServer)) *prot
 	return m
 }
 
-func short(m *protobufs.AgentToServer) { m.AgentDescription = nil }
+// short takes all parts away. It is the first change.
+func short(m *protobufs.AgentToServer) {
+	m.AgentDescription, m.RemoteConfigStatus, m.Health = nil, nil, nil
+}
 
 func status(hash byte, s protobufs.RemoteConfigStatuses, reason string) func(m *protobufs.AgentToServer) {
 	return func(m *protobufs.AgentToServer) {
@@ -158,7 +162,7 @@ func TestPollingAgent(t *testing.T) {
 	}
 	f.wantOffer("no answer to the offer yet", f.poll("a", message(2, short)), -1)
 	f.wantOffer("applied", f.poll("a", message(3, short, status(1, applied, ""))), -1)
-	if a := f.agent(); a.State != agents.Active || a.Version != "1.2.3" || a.Running.Revision != "rev-01" || !a.Connected(f.now()) {
+	if a := f.agent(); a.State != agents.Active || a.Version != "1.2.3" || a.Running.Revision != "rev-01" || !a.Connected(f.store.Now()) {
 		t.Errorf("agent: %+v", a)
 	}
 	f.publish("02")
@@ -266,6 +270,41 @@ func TestLateReportIsNoNewOffer(t *testing.T) {
 	f.wantOffer("report about the new one", f.poll("a", message(4, short, status(2, applied, ""))), -1)
 }
 
+// A new revision can come while an offer is made. The agent gets one of the two, and that one is kept.
+func TestOfferIsWhatWasSent(t *testing.T) {
+	f := newFixture(t)
+	var end atomic.Bool
+	var git sync.WaitGroup
+	git.Go(func() {
+		for i := 0; !end.Load(); i++ {
+			hash := fmt.Sprintf("%02x", 1+i%2)
+			f.store.Publish("rev-"+hash, map[string]*render.Config{"a": {Hash: hash}, "b": {}})
+		}
+	})
+	for i := range 2000 {
+		started := func(m *protobufs.AgentToServer) { m.InstanceUid = [][]byte{uid1, uid2}[i%2] }
+		sent := offered(f.poll("a", message(1, started)))
+		if kept := f.agent().Offered.Hash; kept != fmt.Sprintf("%02x", sent) {
+			t.Errorf("start %d: sent %d, kept %s", i, sent, kept)
+			break
+		}
+	}
+	end.Store(true)
+	git.Wait()
+}
+
+func TestLogHasNoTextOfAnAgent(t *testing.T) {
+	f := newFixture(t)
+	secret := func(m *protobufs.AgentToServer) { m.Health.Status = "PRIVATE-status" }
+	f.poll("a", message(1, status(1, applied, "PRIVATE-reason"), health(false, "PRIVATE-error"), secret))
+	f.publish("02")
+	f.poll("a", message(2, short, status(2, failed, "PRIVATE-reason")))
+	f.poll("a", message(3, short, status(2, applied, ""), health(false, ""), secret))
+	if log := f.log.String(); strings.Contains(log, "PRIVATE") || strings.Count(log, "state=applied") != 2 || strings.Count(log, "state=refused") != 1 {
+		t.Errorf("log:\n%s", log)
+	}
+}
+
 func TestHealthKeepsItsLastValue(t *testing.T) {
 	f := newFixture(t)
 	f.poll("a", message(1, status(1, applied, ""), health(false, "no network")))
@@ -278,9 +317,60 @@ func TestHealthKeepsItsLastValue(t *testing.T) {
 		t.Errorf("healthy again: %+v", a)
 	}
 	// A new instance that does not talk about health has none.
-	f.poll("a", message(1, func(m *protobufs.AgentToServer) { m.InstanceUid = uid2 }))
+	f.poll("a", message(1, func(m *protobufs.AgentToServer) {
+		m.InstanceUid, m.Health, m.Capabilities = uid2, nil, allCapabilities&^reportsHealth
+	}))
 	if a := f.agent(); a.Healthy != nil || a.Reported != "" {
 		t.Errorf("new instance: %+v", a)
+	}
+}
+
+// The Go client sends its description and its config status first on each new connection, but not its health.
+func TestStateIsFullWithAllItsPartsOnly(t *testing.T) {
+	bad := []func(*protobufs.AgentToServer){status(1, applied, ""), health(false, "no network")}
+	for name, tt := range map[string]struct {
+		takeAway     func(m *protobufs.AgentToServer)
+		capabilities uint64
+		full         bool
+	}{
+		"no health":                    {func(m *protobufs.AgentToServer) { m.Health = nil }, allCapabilities, false},
+		"no health, and none promised": {func(m *protobufs.AgentToServer) { m.Health = nil }, allCapabilities &^ reportsHealth, true},
+		"no config status":             {func(m *protobufs.AgentToServer) { m.RemoteConfigStatus = nil }, allCapabilities, false},
+		"no config status, and none promised": {func(m *protobufs.AgentToServer) { m.RemoteConfigStatus = nil },
+			allCapabilities &^ reportsConfig, true},
+		"no description": {func(m *protobufs.AgentToServer) { m.AgentDescription = nil }, allCapabilities, false},
+		"all parts":      {func(*protobufs.AgentToServer) {}, allCapabilities, true},
+	} {
+		f := newFixture(t)
+		f.poll("a", message(1, bad...))
+		f.wait(time.Minute)
+		answer := f.poll("a", message(5, append(bad, tt.takeAway, func(m *protobufs.AgentToServer) { m.Capabilities = tt.capabilities })...))
+		a := f.agent()
+		if (answer.Flags == 0) != tt.full || a.Missing.IsZero() != tt.full {
+			t.Errorf("%s: answer %v, agent %+v", name, answer, a)
+		}
+		if !tt.full && (a.State != agents.Applied || a.Healthy == nil || a.Reported != "01") {
+			t.Errorf("%s: the parts of before are lost: %+v", name, a)
+		}
+		f.wait(2 * askAgain)
+		if again := f.poll("a", message(6, short)); (again.Flags == 0) != tt.full {
+			t.Errorf("%s: the question again: %v", name, again)
+		}
+	}
+}
+
+// Nothing comes any more, so nothing but the time can change the state.
+func TestAgentThatGoesAwayWithAnOpenQuestion(t *testing.T) {
+	f := newFixture(t)
+	f.poll("a", message(1, status(1, applied, ""), health(true, "")))
+	f.poll("a", message(5, short))
+	f.wait(59 * time.Second)
+	if a := f.agent(); a.State != agents.Active {
+		t.Errorf("before a minute: %+v", a)
+	}
+	f.wait(time.Second)
+	if a := f.agent(); a.State != agents.Applied {
+		t.Errorf("after a minute: %+v", a)
 	}
 }
 
@@ -353,7 +443,7 @@ func TestFullStateIsAskedAgainOnANewConnection(t *testing.T) {
 func TestOfferWaitsShortlyForTheFullState(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
-		f.now = time.Now
+		f.store.Now = time.Now
 		f.report("a", 1, agents.ResultApplied)
 		conn := newConn()
 		c := f.connect("a", conn)
@@ -438,7 +528,7 @@ func TestRefusedConfigComesAgainLater(t *testing.T) {
 		for i := range uint64(6 * 24 * 6) { // every 10 minutes for 6 days
 			f.wait(10 * time.Minute)
 			if offered(f.poll("a", message(4+i, says...))) == 2 {
-				hours = append(hours, fmt.Sprint(f.now().Sub(f.start).Hours()))
+				hours = append(hours, fmt.Sprint(f.store.Now().Sub(f.start).Hours()))
 			}
 			if a := f.agent(); a.State != agents.Refused || a.Reason != "no" {
 				t.Fatalf("%s: %+v", name, a)
@@ -458,7 +548,7 @@ func TestRefusedConfigComesAgainLater(t *testing.T) {
 func TestAgentThatGoesBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
-		f.now = time.Now
+		f.store.Now = time.Now
 		conn := newConn()
 		c := f.connect("a", conn)
 		defer c.OnConnectionClose(conn)
@@ -557,7 +647,7 @@ func TestLostPollChangesNoState(t *testing.T) {
 		t.Errorf("%d changes of the state:\n%.2000s", lines, f.log)
 	}
 	f.poll("a", message(5000, short))
-	f.wait(maxMissing - time.Second)
+	f.wait(time.Minute - time.Second)
 	if f.poll("a", message(5001, short)); f.agent().State != agents.Active {
 		t.Error("the question is not open for a minute")
 	}
@@ -587,6 +677,9 @@ func TestAgentThatCountsWrong(t *testing.T) {
 	}
 	if asked > 3 {
 		t.Errorf("asked %d times in two minutes", asked)
+	}
+	if a := f.agent(); a.HealthKnown(f.store.Now()) {
+		t.Error("each message has a gap, but the first one of them counts")
 	}
 	for range 100 {
 		f.wait(time.Minute)
@@ -624,7 +717,7 @@ func TestGoodbyeOverHTTP(t *testing.T) {
 	f := newFixture(t)
 	f.poll("a", message(1))
 	answer := f.poll("a", message(2, short, func(m *protobufs.AgentToServer) { m.AgentDisconnect = &protobufs.AgentDisconnect{} }))
-	if a := f.agent(); answer != nil || a.Connected(f.now()) {
+	if a := f.agent(); answer != nil || a.Connected(f.store.Now()) {
 		t.Errorf("answer %v, agent %+v", answer, a)
 	}
 }
@@ -737,7 +830,7 @@ func TestWebSocketAgent(t *testing.T) {
 		t.Errorf("the same config again: %v", m)
 	}
 	c.OnConnectionClose(conn)
-	if a := f.agent(); a.Open || a.Connected(f.now()) {
+	if a := f.agent(); a.Open || a.Connected(f.store.Now()) {
 		t.Errorf("after the end: %+v", a)
 	}
 }
@@ -779,7 +872,7 @@ func TestHTTPAfterWebSocket(t *testing.T) {
 		t.Error("the WebSocket must be closed")
 	}
 	c.OnConnectionClose(conn)
-	if a := f.agent(); a.Open || !a.Connected(f.now()) {
+	if a := f.agent(); a.Open || !a.Connected(f.store.Now()) {
 		t.Errorf("agent: %+v", a)
 	}
 }
@@ -1134,7 +1227,7 @@ func TestLimitOfAllConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener := &linkListener{Listener: inner, server: newFixture(t).Server, room: make(chan struct{}, 2)}
+	listener := newFixture(t).limit(inner, 2)
 	defer func() { _ = listener.Close() }()
 	accepted := make(chan net.Conn, 5)
 	go func() {
@@ -1164,6 +1257,37 @@ func TestLimitOfAllConnections(t *testing.T) {
 	case <-accepted:
 		t.Error("the place was given back two times")
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// All places are taken by WebSockets, and the listener waits for a free one.
+func TestStopWithoutRoom(t *testing.T) {
+	f := newFixture(t)
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- f.http.Serve(f.limit(inner, 1)) }()
+	conn := dial(t, inner.Addr().String())
+	fmt.Fprint(conn, upgradeRequest+"Authorization: "+basic("a", tokenA)+"\r\n\r\n")
+	answer := make([]byte, 12)
+	if _, err := io.ReadFull(conn, answer); err != nil || string(answer) != "HTTP/1.1 101" {
+		t.Fatalf("%q, error %v", answer, err)
+	}
+	stopped := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		stopped <- f.Stop(ctx)
+	}()
+	select {
+	case err := <-stopped:
+		if err = errors.Join(err, <-served); !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("error %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the stop hangs")
 	}
 }
 

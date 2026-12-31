@@ -191,3 +191,20 @@ func TestFormat(t *testing.T) {
 		}
 	}
 }
+
+func TestOrigin(t *testing.T) {
+	git := func(url, branch, dir string) Source { return Source{Git: &Git{URL: url, Branch: branch, Dir: dir}} }
+	seen := map[Origin]bool{}
+	for _, source := range []Source{
+		{Folder: "/a"}, {Folder: "/b"}, git("https://example.com/a", "main", "x"), git("https://example.com/b", "main", "x"),
+		git("https://example.com/a", "next", "x"), git("https://example.com/a", "main", "y"),
+	} {
+		seen[source.Origin()] = true
+	}
+	if len(seen) != 6 {
+		t.Errorf("%d origins: %v", len(seen), seen)
+	}
+	if got := git("https://me:SECRET@example.com/a", "main", "x").Origin(); !seen[got] {
+		t.Errorf("the login is not a part of it: %v", got)
+	}
+}

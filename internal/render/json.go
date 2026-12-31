@@ -24,6 +24,7 @@ var (
 	errDepth = fmt.Errorf("nesting over %d", maxDepth)
 	errPath  = fmt.Errorf("the keys that lead to a value have more than %d characters", maxPath)
 	errUTF8  = errors.New("the text is not UTF-8")
+	errNodes = fmt.Errorf("more than %d keys and values", maxNodes)
 )
 
 // parseJSON reads one JSON value. Numbers stay as they are written.
@@ -122,20 +123,19 @@ func writeJSON(value any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-// checkJSONReaders looks at all keys and texts, also in lists.
-func checkJSONReaders(value any) error {
+func checkJSONTexts(value any) error {
 	switch v := value.(type) {
 	case string:
 		return checkText(v)
 	case []any:
 		for _, child := range v {
-			if err := checkJSONReaders(child); err != nil {
+			if err := checkJSONTexts(child); err != nil {
 				return err
 			}
 		}
 	case map[string]any:
 		for _, key := range slices.Sorted(maps.Keys(v)) {
-			if err := errors.Join(checkKey(key), checkJSONReaders(v[key])); err != nil {
+			if err := errors.Join(checkKey(key), checkJSONTexts(v[key])); err != nil {
 				return err
 			}
 		}

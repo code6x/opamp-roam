@@ -36,7 +36,6 @@ type Server struct {
 	lib     server.OpAMPServer
 	handler server.HTTPHandlerFunc
 	http    *http.Server
-	now     func() time.Time
 
 	Offers      atomic.Int64
 	WrongLogins atomic.Int64
@@ -53,7 +52,7 @@ type (
 
 // New makes a server that is not listening yet.
 func New(path string, store *agents.Store, tokens *Tokens, log *slog.Logger) (*Server, error) {
-	s := &Server{path: path, store: store, tokens: tokens, log: log, now: time.Now, peers: map[string]*peer{}}
+	s := &Server{path: path, store: store, tokens: tokens, log: log, peers: map[string]*peer{}}
 	s.lib = server.New(libLogger{log})
 	handler, connContext, err := s.lib.Attach(server.Settings{
 		Callbacks:             types.Callbacks{OnConnecting: s.connecting},
@@ -92,7 +91,7 @@ func New(path string, store *agents.Store, tokens *Tokens, log *slog.Logger) (*S
 
 // Serve answers until Stop. A nil certificate means that a proxy does TLS.
 func (s *Server) Serve(listener net.Listener, certificate *tls.Certificate) error {
-	listener = &linkListener{Listener: listener, server: s, room: make(chan struct{}, maxOpen)}
+	listener = s.limit(listener, maxOpen)
 	var err error
 	if certificate == nil {
 		err = s.http.Serve(listener)
@@ -137,7 +136,7 @@ func isPoll(r *http.Request) bool { return r.Header.Get("Content-Type") == "appl
 
 func (s *Server) logWrongLogin(r *http.Request) {
 	s.mu.Lock()
-	now := s.now()
+	now := s.store.Now()
 	quiet := now.Sub(s.loggedAt) < logEvery
 	if !quiet {
 		s.loggedAt = now
@@ -199,7 +198,7 @@ func (s *Server) connected(ss *session) {
 		p.newest = ss.place.number
 		old, p.current = p.current, ss
 		p.lost() // what was sent on the old connection
-		s.store.Update(name, func(a *agents.Agent) { a.Open, a.LastContact = true, s.now() })
+		s.store.Update(name, func(a *agents.Agent) { a.Open, a.LastContact = true, s.store.Now() })
 	}
 	s.mu.Unlock()
 	if old != nil {
@@ -284,13 +283,12 @@ func (s *Server) receive(name string, msg *protobufs.AgentToServer, polls bool) 
 		return badUID(msg.InstanceUid)
 	}
 	p := s.peer(name)
-	now := s.now()
-	full := p.hear(msg, now)
+	now := s.store.Now()
 	s.store.Update(name, func(a *agents.Agent) {
 		before, sure := a.Reported, !a.Unsure
 		a.LastContact = now
 		a.Polls = polls && msg.AgentDisconnect == nil
-		apply(a, msg, full)
+		apply(a, msg, p.hear(a, msg, now))
 		if sure && before != "" && before == p.sent && a.Reported != before {
 			p.leaves(before)
 		}
@@ -311,21 +309,16 @@ func (s *Server) receive(name string, msg *protobufs.AgentToServer, polls bool) 
 // has mu.
 func (s *Server) news(name string, msg *protobufs.ServerToAgent) {
 	p := s.peer(name)
-	now := s.now()
-	s.store.Update(name, func(a *agents.Agent) {
-		a.Incomplete = !p.missing.IsZero() && now.Sub(p.missing) >= maxMissing
-	})
-	agent, config := s.store.Get(name)
+	now := s.store.Now()
 	if len(msg.InstanceUid) == 0 {
 		msg.InstanceUid = []byte(p.instance)
 	}
 	msg.Capabilities = capabilities
-	if p.ask(&agent, now) {
+	if p.ask(s.store.Get(name), now) {
 		msg.Flags = uint64(protobufs.ServerToAgentFlags_ServerToAgentFlags_ReportFullState)
 	}
-	if config != nil && p.due(&agent, now) {
+	if config := s.store.Offer(name, func(a *agents.Agent) bool { return p.due(a, now) }); config != nil {
 		p.offered(config.Hash, now)
-		s.store.Update(name, func(a *agents.Agent) { a.SetOffered(now) })
 		s.Offers.Add(1)
 		msg.RemoteConfig = remoteConfig(config)
 	}
