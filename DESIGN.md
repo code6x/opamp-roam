@@ -78,7 +78,8 @@ configs/
 
 Only files that the profile names, groups that an agent is in, and agents that the server config has may be there. All
 else is an error, so a typing mistake is found and not ignored. `README.md` is allowed in each folder. Symlinks,
-submodules, a file over 256 KiB and more than 4 MiB in all are errors.
+submodules, a file over 256 KiB (for a
+merged file: all its layers together) and more than 4 MiB in all are errors.
 
 A file that no layer has is not sent. An agent without any file gets no offer: it keeps what it has. (An empty config map
 would stop an OpenTelemetry Collector.) To take all settings away, send an empty object: `{}`.
@@ -111,6 +112,8 @@ So that an agent reads the same keys as the server, a file with a list in `allow
 - a YAML key without quotes that some YAML versions do not read as a text (`on`, `yes`, `~`, `1_000`), an alias, an
   anchor or `<<`.
 
+An alias, a list or an object as a key is an error in every YAML file.
+
 The check runs on the rendered file of each agent, and on each layer file alone, so a wrong key is found also when a
 later layer hides it.
 
@@ -124,8 +127,9 @@ Every `poll` the server looks for a new revision. The time between two tries gro
   `ssh` and (for tests) `file` are allowed.
 - **folder**: read twice; used only when both are the same.
 
-A revision is marked in `state_dir` before it is rendered. When the program ends in the middle, the revision is refused
-after the restart, so a commit cannot stop the server for good. The git cache is made new when it grows over 64 MiB, and
+A try to render a revision is counted in `state_dir` before it starts, together with the version of the program. When
+two tries did not end, because the program was killed, the revision is refused until the program has another version. So
+a commit cannot stop the server for good, and one power cut does no harm. The git cache is made new when it grows over 64 MiB, and
 a fetch that brings more than that is stopped.
 
 The files of the last good revision are kept in `state_dir`, with the source they came from: another `url`, `branch`,
@@ -136,24 +140,26 @@ of now. When they do not pass, nothing is offered until a good revision comes.
 
 `Authorization: Basic` with the name of the agent and its token, or `Authorization: Bearer` with the token alone. Tokens
 have 20 characters at least, and two agents cannot have the same one. Compared in constant time. The files are read again
-every minute, so a new token needs no restart. A wrong login gets 401
-after a second. It never blocks others: behind a proxy all agents come from one address.
+every minute, so a new token needs no restart. A wrong login gets 401 at
+once, and the connection is closed. Tokens are long and random, so there is nothing to guess and nothing to slow down.
 
 ## OpAMP
 
 - **Fingerprint** (`config_hash`): SHA-256 over the files sorted by key, each as key, type and body, each with its length.
 - **An offer goes out** when the agent accepts remote config and the hash it reported last is another one than the
-  wanted one. A hash that the agent refused stays `refused`, also when the agent goes
-  back to another one. It is offered again when the agent asks for it with a new full state, at most once an hour, and
-  when the wanted config was another one in between. A new config goes to a connected WebSocket at once, and to
+  wanted one. A hash that the agent refused stays `refused` until it
+  applies it, or until another config is wanted and the agent answered that one. It is offered again after an hour, and
+  each time the pause is twice as long, one day at most. A new config goes to a connected WebSocket at once, and to
   an HTTP agent with its next poll.
 - **State is per login.** The agent leaves out what did not change, so the last value of each part is kept. When a sequence number is
   missing, or the server knows nothing of this instance, it asks for the full state, and again after a growing pause until
-  the state is complete. This holds up an offer for 10 seconds at most. Until then nobody is called healthy.
+  the state is complete. This holds up an offer for 10 seconds at most. A question that stays
+  open for a minute makes the health unknown.
 - **A new connection of the same agent** closes the older one: a roaming device often comes back before the old
   connection is found dead.
 - **Not used:** connection settings offers, packages, commands, custom messages.
-- Limits: 1 MiB for a message, 4 connections for one agent while one is replaced, times for the header and for idle.
+- Limits: 1 MiB for a message, 4 connections for one agent while one is replaced, 10 seconds for the header, 2000
+  connections in all. For more protection the server needs a proxy in front of it.
 
 ## State of an agent
 
