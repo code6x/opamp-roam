@@ -1,0 +1,145 @@
+package opamp
+
+import (
+	"time"
+
+	"github.com/open-telemetry/opamp-go/protobufs"
+
+	"github.com/code6x/opamp-roam/internal/agents"
+)
+
+const (
+	// The question for the full state is asked again after a pause that grows from firstPause to maxPause.
+	firstPause = 10 * time.Second
+	maxPause   = time.Hour
+	// askAgain keeps an agent that counts wrong from sending its full state all the time.
+	askAgain = time.Minute
+	// holdOffer is how long an offer waits for the full state, which may say that it is not needed. With
+	// the second between two looks it is 10 seconds at most.
+	holdOffer = 9 * time.Second
+	// repeatAfter is when an offer without an answer is sent again on the same connection. It grows too.
+	repeatAfter = time.Minute
+	// maxZeros is how many times the sequence number 0 may come again and mean a lost answer. An agent
+	// that does not count has it for ever.
+	maxZeros = 10
+
+	acceptsConfig = uint64(protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig)
+	reportsConfig = uint64(protobufs.AgentCapabilities_AgentCapabilities_ReportsRemoteConfig)
+	reportsHealth = uint64(protobufs.AgentCapabilities_AgentCapabilities_ReportsHealth)
+)
+
+// peer is what the server knows of an agent only while it runs.
+type peer struct {
+	links   []*link  // the open connections, the one that was used last is at the end
+	number  uint64   // of the last request that was let in
+	newest  uint64   // of the newest one that was heard: an older one does not count any more
+	current *session // the WebSocket in use, nil for an agent that polls
+
+	instance string
+	sequence uint64
+	zeros    int
+	accepts  bool // it takes a remote config
+	reports  bool // it reports what it did with it
+
+	asked    bool // the full state was asked for, and did not come yet
+	askedAt  time.Time
+	askPause time.Duration
+
+	sent      string // the hash of the last offer, empty when it may be sent again
+	sentAt    time.Time
+	sentPause time.Duration
+	left      string        // the last offer that the agent had and went away from
+	leftPause time.Duration // how long it is not sent again after that
+}
+
+func grow(pause, first time.Duration) time.Duration { return min(max(2*pause, first), maxPause) }
+
+// hear compares a message with the one before. full means that the message has the full state, so a part
+// that is not in it does not exist.
+func (p *peer) hear(a *agents.Agent, msg *protobufs.AgentToServer, now time.Time) (full bool) {
+	known := string(msg.InstanceUid) == p.instance
+	again := known && msg.SequenceNum == p.sequence
+	gap := known && !again && msg.SequenceNum != p.sequence+1
+	if !known {
+		p.zeros, p.asked, p.askPause = 0, false, min(p.askPause, askAgain)
+	}
+	if again && msg.SequenceNum == 0 {
+		p.zeros++
+	}
+	if (!known || gap) && a.Missing.IsZero() {
+		a.Missing = now
+	}
+	// The same number means that our answer got lost.
+	if !known || again && (msg.SequenceNum != 0 || p.zeros <= maxZeros) {
+		p.lost()
+	}
+	p.instance, p.sequence = string(msg.InstanceUid), msg.SequenceNum
+	p.accepts, p.reports = msg.Capabilities&acceptsConfig != 0, msg.Capabilities&reportsConfig != 0
+
+	// The answer to our question is all that the agent has: the Python client has no status without a config.
+	if msg.AgentDescription == nil || !p.asked && !hasAll(msg) {
+		return false
+	}
+	full = !a.Missing.IsZero() || p.asked
+	a.Missing, p.asked, p.askPause = time.Time{}, false, askAgain
+	return full
+}
+
+// lost is for an answer that the agent did not get, or may not have got.
+func (p *peer) lost() {
+	p.sent = ""
+	if p.asked {
+		p.asked, p.askPause = false, 0
+	}
+}
+
+// ask tells if the agent must be asked for its full state now.
+func (p *peer) ask(agent *agents.Agent, now time.Time) bool {
+	// The last report is about the wanted config, but then the agent got another one.
+	unsure := p.reports && agent.Unsure && agent.Reported == agent.Wanted.Hash
+	if agent.Missing.IsZero() && !unsure || now.Sub(p.askedAt) < p.askPause {
+		return false
+	}
+	p.asked, p.askedAt, p.askPause = true, now, grow(p.askPause, firstPause)
+	return true
+}
+
+// due tells if the wanted config must be offered now.
+func (p *peer) due(agent *agents.Agent, now time.Time) bool {
+	wanted := agent.Wanted.Hash
+	switch {
+	case !p.accepts, now.Sub(agent.Missing) < holdOffer:
+		return false
+	case agent.State == agents.Refused:
+		return agent.Retry(now)
+	case agent.Reported == wanted && !agent.Unsure:
+		return false
+	case p.sent == wanted:
+		return p.reports && now.Sub(p.sentAt) >= p.sentPause
+	case p.left == wanted:
+		return now.Sub(p.sentAt) >= p.leftPause
+	}
+	return true
+}
+
+// offered keeps that the config was sent now.
+func (p *peer) offered(hash string, now time.Time) {
+	if p.sent == hash {
+		p.sentPause = grow(p.sentPause, repeatAfter)
+	} else {
+		p.sentPause = repeatAfter
+	}
+	if p.left != hash {
+		p.left, p.leftPause = "", 0
+	}
+	p.sent, p.sentAt = hash, now
+}
+
+// leaves is for an agent that had the last offer and reports another config now: it gets the offer again,
+// but each time later.
+func (p *peer) leaves(hash string) {
+	if p.left == hash {
+		p.leftPause = grow(p.leftPause, repeatAfter)
+	}
+	p.left, p.sent = hash, ""
+}

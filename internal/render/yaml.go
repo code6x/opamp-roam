@@ -1,0 +1,341 @@
+package render
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/code6x/opamp-roam/internal/text"
+)
+
+const (
+	stringTag = "!!str"
+	mapTag    = "!!map"
+	nullTag   = "!!null"
+	binaryTag = "!!binary"
+)
+
+// directive finds a % at the start of a line. For the parser also the characters that end a line in
+// YAML 1.1 only do that.
+var directive = regexp.MustCompile("(?:^\ufeff?|[\n\r\u0085\u2028\u2029])%")
+
+// notText finds plain keys that YAML 1.1 or 1.2 can read as null, a truth value, a number, a date or a
+// special key. For numbers and dates it looks only at the characters.
+var notText = regexp.MustCompile(`^(?:|~|=|<<|[-+]?\.(?i:inf|nan)|(?i:y|n|yes|no|on|off|true|false|null)|[-+.]*(?:\.|[0-9][-+.:0-9a-fA-FxXoOtTzZ_ \t]*))$`)
+
+// parseYAML reads one YAML document and returns its root.
+func parseYAML(data []byte) (root *yaml.Node, err error) {
+	// The input comes from a repo: a fault in the parser must not stop the server.
+	defer func() {
+		if r := recover(); r != nil {
+			root, err = nil, fmt.Errorf("the YAML parser failed: %.*s", maxShownText, fmt.Sprint(r))
+		}
+	}()
+	if !utf8.Valid(data) {
+		return nil, errUTF8
+	}
+	if directive.Match(data) {
+		return nil, errors.New("a line that starts with % is not allowed")
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); errors.Is(err, io.EOF) {
+		return nil, errors.New("the file is empty")
+	} else if err != nil {
+		return nil, shortError(err)
+	}
+	if err := dec.Decode(new(yaml.Node)); err == nil {
+		return nil, errors.New("more than one YAML document")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, shortError(err)
+	}
+	root = doc.Content[0]
+	return root, checkYAML(root, 0, 0)
+}
+
+// shortError cuts an error of the parser: it can hold a whole name from the file.
+func shortError(err error) error { return errors.New(text.Clean(err.Error(), maxShownText)) }
+
+// checkYAML refuses a deep nesting, long keys and a key that is there twice. path is the number of
+// characters of the keys that lead to the node.
+func checkYAML(node *yaml.Node, depth, path int) error {
+	if node.Kind != yaml.MappingNode && node.Kind != yaml.SequenceNode {
+		return nil
+	}
+	if depth == maxDepth {
+		return errDepth
+	}
+	if node.Kind == yaml.MappingNode {
+		if err := checkKeys(node, path); err != nil {
+			return err
+		}
+	}
+	for i, child := range node.Content {
+		below := path
+		if node.Kind == yaml.MappingNode {
+			below += utf8.RuneCountInString(keyText(node.Content[i&^1]))
+		}
+		if err := checkYAML(child, depth+1, below); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkKeys(node *yaml.Node, path int) error {
+	seen := map[keyID]bool{}
+	for key := range pairs(node) {
+		if key.Kind == yaml.AliasNode && key.Alias.Kind == yaml.ScalarNode {
+			key = key.Alias
+		}
+		if path+utf8.RuneCountInString(keyText(key)) > maxPath {
+			return fmt.Errorf("line %d: %w", key.Line, errPath)
+		}
+		id := idOf(key)
+		if seen[id] {
+			return fmt.Errorf("line %d: the key %.*q is there twice in one object", key.Line, maxShownText, keyText(key))
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+// keyID is the same for two keys that are the same for a reader, like 1, 0x1 and 1.0.
+type keyID struct{ kind, value string }
+
+func idOf(key *yaml.Node) keyID {
+	if key.Kind != yaml.ScalarNode {
+		return keyID{"", keyText(key)}
+	}
+	tag := key.ShortTag()
+	if tag == stringTag {
+		return keyID{tag, key.Value}
+	}
+	var value any
+	if err := key.Decode(&value); err != nil {
+		return keyID{tag, key.Value}
+	}
+	switch v := value.(type) {
+	case nil:
+		return keyID{nullTag, ""}
+	case bool:
+		return keyID{"!!bool", strconv.FormatBool(v)}
+	case int, int64, uint64:
+		return keyID{"number", fmt.Sprint(v)}
+	case float64:
+		if v == 0 {
+			v = 0 // -0.0 is the same number
+		}
+		return keyID{"number", strconv.FormatFloat(v, 'f', -1, 64)}
+	case time.Time:
+		return keyID{"!!timestamp", v.UTC().String()}
+	case string:
+		if tag == binaryTag {
+			return keyID{stringTag, v}
+		}
+	}
+	return keyID{tag, key.Value}
+}
+
+// keyText names a key. A list or an object can be one, when the file has no strict rules.
+func keyText(key *yaml.Node) string {
+	if key.Kind == yaml.ScalarNode {
+		return key.Value
+	}
+	return yamlText(key)
+}
+
+// pairs goes over the keys and values of a mapping.
+func pairs(node *yaml.Node) func(yield func(key, value *yaml.Node) bool) {
+	return func(yield func(key, value *yaml.Node) bool) {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if !yield(node.Content[i], node.Content[i+1]) {
+				return
+			}
+		}
+	}
+}
+
+// checkStrict makes sure that each reader sees the same as this server.
+func checkStrict(raw []byte, root *yaml.Node) error {
+	if bytes.ContainsAny(raw, "\u0085\u2028\u2029") { // they end a line in YAML 1.1 only
+		return errors.New("the characters U+0085, U+2028 and U+2029 are not allowed here")
+	}
+	if countYAML(root) > maxNodes {
+		return errNodes
+	}
+	return checkPlain(root, false)
+}
+
+// checkPlain refuses anchors, aliases, merge keys, and a key that some reader does not take as a text.
+func checkPlain(node *yaml.Node, isKey bool) error {
+	switch {
+	case node.Kind == yaml.AliasNode || node.Anchor != "":
+		return fmt.Errorf("line %d: anchors and aliases are not allowed here", node.Line)
+	case !isKey:
+	case node.Value == "<<":
+		return fmt.Errorf("line %d: the merge key << is not allowed here", node.Line)
+	case node.ShortTag() != stringTag || node.Style&quoted == 0 && notText.MatchString(node.Value):
+		return fmt.Errorf("line %d: a key must be a text here: put %.*q in quotes", node.Line, maxShownText, keyText(node))
+	}
+	for i, child := range node.Content {
+		if err := checkPlain(child, node.Kind == yaml.MappingNode && i%2 == 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkYAMLTexts(node *yaml.Node, isKey bool) error {
+	if node.Kind == yaml.ScalarNode {
+		check := checkText
+		if isKey {
+			check = checkKey
+		}
+		if err := check(decoded(node)); err != nil {
+			return fmt.Errorf("line %d: %w", node.Line, err)
+		}
+	}
+	for i, child := range node.Content {
+		if err := checkYAMLTexts(child, node.Kind == yaml.MappingNode && i%2 == 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const quoted = yaml.DoubleQuotedStyle | yaml.SingleQuotedStyle | yaml.LiteralStyle | yaml.FoldedStyle
+
+// decoded gives the text that a reader gets: base64 can hide something.
+func decoded(node *yaml.Node) string {
+	var value string
+	if node.ShortTag() == binaryTag && node.Decode(&value) == nil {
+		return value
+	}
+	return node.Value
+}
+
+// mergeYAML lays over on base, and changes base.
+func mergeYAML(base, over *yaml.Node) *yaml.Node {
+	if base.Kind != yaml.MappingNode || over.Kind != yaml.MappingNode {
+		return over
+	}
+	if len(base.Content) == 0 {
+		base.Style = over.Style // else a base of `{}` puts all on one line
+	}
+	if over.ShortTag() != mapTag {
+		base.Tag = over.Tag
+	}
+	position := map[string]int{}
+	for i := 0; i < len(base.Content); i += 2 {
+		position[base.Content[i].Value] = i + 1
+	}
+	for key, value := range pairs(over) {
+		if i, ok := position[key.Value]; ok {
+			base.Content[i] = mergeYAML(base.Content[i], value)
+		} else {
+			base.Content = append(base.Content, key, value)
+		}
+	}
+	return base
+}
+
+// tidy takes out what the encoder writes in a wrong way: comments can go to a wrong place, and an empty
+// value can get lost.
+func tidy(node *yaml.Node) {
+	node.HeadComment, node.LineComment, node.FootComment = "", "", ""
+	if node.ShortTag() == nullTag && node.Value == "" {
+		node.Value, node.Style = "null", 0
+	}
+	for _, child := range node.Content {
+		tidy(child)
+	}
+}
+
+func writeYAML(root *yaml.Node) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	err := errors.Join(enc.Encode(root), enc.Close())
+	return buf.Bytes(), err
+}
+
+func countYAML(node *yaml.Node) int {
+	count := 1
+	for _, child := range node.Content {
+		count += countYAML(child)
+	}
+	return count
+}
+
+func sameYAML(a, b *yaml.Node) bool {
+	return a.Kind == b.Kind && a.ShortTag() == b.ShortTag() && a.Value == b.Value &&
+		slices.EqualFunc(a.Content, b.Content, sameYAML)
+}
+
+// yamlText writes a value on one line for a person. An alias is not followed: that could grow without
+// an end.
+func yamlText(node *yaml.Node) string {
+	var b strings.Builder
+	writeText(&b, node)
+	return b.String()
+}
+
+func writeText(b *strings.Builder, node *yaml.Node) {
+	tag := node.ShortTag()
+	explicit := node.Style&yaml.TaggedStyle != 0
+	if explicit && tag != stringTag && tag != mapTag && tag != "!!seq" {
+		b.WriteString(printable(tag) + " ") // it can change the value
+	}
+	switch node.Kind {
+	case yaml.AliasNode:
+		b.WriteString("*" + printable(node.Value))
+	case yaml.SequenceNode:
+		b.WriteByte('[')
+		for i, child := range node.Content {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			writeText(b, child)
+		}
+		b.WriteByte(']')
+	case yaml.MappingNode:
+		b.WriteByte('{')
+		for i, child := range node.Content {
+			switch {
+			case i%2 == 1:
+				b.WriteString(": ")
+			case i > 0:
+				b.WriteString(", ")
+			}
+			writeText(b, child)
+		}
+		b.WriteByte('}')
+	default:
+		switch {
+		case explicit || tag == stringTag:
+			b.WriteString(strconv.Quote(node.Value))
+		case tag == nullTag:
+			b.WriteString("null")
+		default: // a number, a truth value or a date
+			b.WriteString(printable(node.Value))
+		}
+	}
+}
+
+// printable puts a text in quotes when a character of it cannot be seen or needs an escape.
+func printable(s string) string {
+	if quoted := strconv.Quote(s); quoted != `"`+s+`"` {
+		return quoted
+	}
+	return s
+}
