@@ -110,7 +110,9 @@ func (a *Agent) SetReport(r Report) {
 	if r.Full || a.Reported == a.Offered.Hash {
 		a.Unsure = false
 	}
-	if r.Result != ResultFailed {
+	// An agent that goes back after a refusal, and cannot use its old config either, still refused the wanted one.
+	wentBack := a.RefusedHash != "" && a.RefusedHash == a.Wanted.Hash && a.Reported != a.RefusedHash
+	if r.Result != ResultFailed || wentBack {
 		return
 	}
 	if a.RefusedHash != a.Reported {
@@ -187,7 +189,7 @@ func (a *Agent) state(now time.Time) State {
 	switch {
 	case a.Wanted.Hash == "":
 		return None
-	case a.RefusedHash == a.Wanted.Hash:
+	case a.RefusedHash == a.Wanted.Hash, a.Reported == a.Wanted.Hash && a.ReportResult == ResultFailed:
 		return Refused
 	case a.Reported != a.Wanted.Hash || a.Unsure || a.ReportResult != ResultApplied:
 		return Waiting

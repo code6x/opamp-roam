@@ -359,6 +359,54 @@ func TestStateIsFullWithAllItsPartsOnly(t *testing.T) {
 	}
 }
 
+// The Python client promises to report its config, but sends no status while it has none. So after its restart the
+// old report must not stay.
+func TestAgentThatHasLessThanItPromises(t *testing.T) {
+	f := newFixture(t)
+	f.poll("a", message(5, status(1, applied, "")))
+	if a := f.agent(); a.State != agents.Active {
+		t.Fatalf("state %s", a.State)
+	}
+
+	restarted := func(m *protobufs.AgentToServer) { m.InstanceUid, m.RemoteConfigStatus = uid2, nil }
+	for sequence := uint64(0); sequence < 10; sequence++ {
+		if offered(f.poll("a", message(sequence, restarted))) == 1 {
+			return
+		}
+		f.wait(30 * time.Second)
+	}
+	t.Errorf("no offer in 5 minutes: %+v", f.agent())
+}
+
+// A Supervisor goes back to its old config, and that one does not start any more either.
+func TestAgentThatRefusesTheOldConfigToo(t *testing.T) {
+	f := newFixture(t)
+	f.poll("a", message(0, status(1, applied, "")))
+	f.publish("02")
+	offers := 0
+	for sequence := uint64(1); sequence < 2*60*24; sequence += 3 {
+		if offered(f.poll("a", message(sequence, short))) == 2 {
+			offers++
+			f.poll("a", message(sequence+1, short, status(2, failed, "the port is taken")))
+			f.poll("a", message(sequence+2, short, status(1, failed, "the port is taken")))
+		} else {
+			f.poll("a", message(sequence+1, short))
+			f.poll("a", message(sequence+2, short))
+		}
+		if a := f.agent(); a.State != agents.Refused || a.RefusedHash != "02" {
+			t.Fatalf("after %d offers: state %s, refused %q", offers, a.State, a.RefusedHash)
+		}
+		f.wait(90 * time.Second)
+	}
+	if offers < 2 || offers > 6 { // now, then after 1, 2, 4, 8 and 16 hours
+		t.Errorf("%d offers in a day and a half", offers)
+	}
+	f.publish("01")
+	if a := f.agent(); a.State != agents.Refused {
+		t.Errorf("the old config is wanted again: state %s", a.State)
+	}
+}
+
 // Nothing comes any more, so nothing but the time can change the state.
 func TestAgentThatGoesAwayWithAnOpenQuestion(t *testing.T) {
 	f := newFixture(t)

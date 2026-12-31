@@ -76,7 +76,8 @@ func (p *peer) hear(a *agents.Agent, msg *protobufs.AgentToServer, now time.Time
 	p.instance, p.sequence = string(msg.InstanceUid), msg.SequenceNum
 	p.accepts, p.reports = msg.Capabilities&acceptsConfig != 0, msg.Capabilities&reportsConfig != 0
 
-	if !hasAll(msg) {
+	// The answer to our question is all that the agent has: the Python client has no status without a config.
+	if msg.AgentDescription == nil || !p.asked && !hasAll(msg) {
 		return false
 	}
 	full = !a.Missing.IsZero() || p.asked
@@ -88,7 +89,7 @@ func (p *peer) hear(a *agents.Agent, msg *protobufs.AgentToServer, now time.Time
 func (p *peer) lost() {
 	p.sent = ""
 	if p.asked {
-		p.askPause = 0
+		p.asked, p.askPause = false, 0
 	}
 }
 
